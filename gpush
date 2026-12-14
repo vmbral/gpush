@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # gpush - add/commit/push tracked repos.
-# Pushes ALL branches to the GitHub remote, current branch to origin (school).
-# If a push is rejected because the remote moved, it asks before pulling (rebase).
+# Pushes ALL branches to ALL remotes (origin/school + GitHub), after pulling
+# (rebase) any branch that is behind a remote. If a push is rejected because
+# the remote moved, it asks before pulling (rebase).
 
 REPOS_FILE="${GPUSH_REPOS_FILE:-$HOME/.gpush_repos}"
 MODE="interactive"   # interactive | silent | ask
 EXPLICIT_MSG=""
+PULL_SPEC=""         # pull source: both (default) | origin | github | <remote>
 
 usage() {
   cat <<'EOF'
@@ -14,17 +16,23 @@ Usage:
   gpush "commit message"      Same, but commit with your message
   gpush commit [message] [repo-path]
                               Same as above ("commit" keyword optional)
-  gpush push [repo-path]      Push only (no commit): all branches to GitHub,
-                              current branch to origin
-  gpush pull [repo-path]      Fetch + pull --rebase current branch
-  gpush status [repo-path]    Show branch, dirty files, ahead/behind per remote
+  gpush push [repo-path]      Push only (no commit): all branches to origin
+                              (school) and to the GitHub remote
+  gpush pull [remote] [path]  Fetch + pull --rebase ALL local branches.
+                              Remote: both (default) | origin | github | a
+                              remote name. With no remote argument in a
+                              terminal it asks: both / origin / GitHub.
+  gpush status [repo-path]    Fetch, then show branch, dirty files,
+                              ahead/behind per remote
   gpush track <path>...       Add repo(s) to ~/.gpush_repos
   gpush untrack <path>        Remove repo from ~/.gpush_repos
   gpush list                  List tracked repos
   gpush auto --silent|--ask   Watcher mode (used by gpush-watcher.sh)
   gpush --help
 
-Push rejected (remote has new commits)? gpush asks "pull (rebase) now?"
+Before pushing a branch, gpush fetches origin and the GitHub remote; if the
+branch is behind either one (e.g. a teammate pushed only to Intra), it asks
+"pull (rebase) now?", pulls, then pushes the updated branch to both remotes.
 In --silent mode it rebases automatically instead of asking.
 The GitHub remote is the one named "github", else the first remote whose
 URL contains "github" (github.com or the github-personal SSH alias), so
@@ -100,24 +108,38 @@ github_remote() {
   done
 }
 
-# 0 if working tree dirty OR any branch ahead of its remote / not yet pushed.
+# Every remote gpush syncs: origin (e.g. school/Intra) + the GitHub remote,
+# de-duplicated (a repo whose only GitHub remote is named "origin" syncs once).
+all_remotes() {
+  local gh
+  gh=$(github_remote)
+  if has_remote origin; then printf 'origin\n'; fi
+  if [ -n "$gh" ] && [ "$gh" != "origin" ]; then printf '%s\n' "$gh"; fi
+}
+
+# Remotes selected by a pull spec: ""|both|all, origin|intra, github, or an
+# explicit remote name. Printed one per line; empty if it matches nothing.
+select_remotes() {
+  local spec="$1" gh
+  case "$spec" in
+    ""|b|both|all) all_remotes ;;
+    o|origin|intra) has_remote origin && printf 'origin\n' ;;
+    g|github) gh=$(github_remote); [ -n "$gh" ] && printf '%s\n' "$gh" ;;
+    *) has_remote "$spec" && printf '%s\n' "$spec" ;;
+  esac
+}
+
+# 0 if working tree dirty OR any local branch differs from any remote
+# (ahead, behind, or not yet pushed there -- all need a sync).
 needs_work() {
   is_dirty && return 0
-  local b gh lb
-  b=$(cur_branch); [ -n "$b" ] || return 1
-  if has_remote origin && git rev-parse --verify -q "origin/$b" >/dev/null 2>&1; then
-    [ -n "$(git log "origin/$b..$b" --oneline 2>/dev/null)" ] && return 0
-  fi
-  gh=$(github_remote)
-  if [ -n "$gh" ]; then
-    for lb in $(local_branches); do
-      if git rev-parse --verify -q "$gh/$lb" >/dev/null 2>&1; then
-        [ -n "$(git log "$gh/$lb..$lb" --oneline 2>/dev/null)" ] && return 0
-      else
-        return 0
-      fi
+  local lb remote ref
+  for lb in $(local_branches); do
+    for remote in $(all_remotes); do
+      ref=$(git rev-parse -q --verify "$remote/$lb" 2>/dev/null) || return 0
+      [ "$(git rev-parse -q --verify "$lb" 2>/dev/null)" != "$ref" ] && return 0
     done
-  fi
+  done
   return 1
 }
 
@@ -138,6 +160,22 @@ pull_branch() {
   fi
   [ "$switched" -eq 1 ] && git checkout -q "$orig" >/dev/null 2>&1
   return "$rc"
+}
+
+# Fetch each remote; if branch is behind one (e.g. teammate pushed only to
+# Intra), pull --rebase from it first. Returns 1 if behind and the pull was
+# declined/failed -- caller must not push that (stale) branch anywhere.
+pre_pull_branch() {
+  local branch="$1"; shift
+  local remote
+  for remote in "$@"; do
+    git fetch -q "$remote" "$branch" >/dev/null 2>&1 || true
+    if git rev-parse --verify -q "$remote/$branch" >/dev/null 2>&1 \
+       && [ -n "$(git log "$branch..$remote/$branch" --oneline 2>/dev/null)" ]; then
+      pull_decision "$remote" "$branch" || return 1
+      pull_branch "$remote" "$branch" || return 1
+    fi
+  done
 }
 
 # Push one branch; on rejection ask/auto-pull then retry once.
@@ -172,9 +210,11 @@ commit_if_dirty() {
   fi
 }
 
-# Core: [commit] + push all branches to GitHub remote + current branch to origin.
+# Core: [commit] + sync every branch with every remote (origin + GitHub).
+# Per branch: pull --rebase from any remote it is behind, then push to all.
 process_repo() {
-  local repo="$1" msg="$2" do_commit="$3" gh branch failures=0 lb
+  local repo="$1" msg="$2" do_commit="$3" branch failures=0 lb remote
+  local remotes=()
   cd "$repo" || return 1
   branch=$(cur_branch)
   if [ -z "$branch" ]; then echo "== $repo: detached HEAD, skipped"; return 1; fi
@@ -186,20 +226,23 @@ process_repo() {
     echo "  warning: uncommitted changes (push-only mode, not committing)"
   fi
 
-  gh=$(github_remote)
-  if [ -n "$gh" ]; then
-    for lb in $(local_branches); do
-      echo "  push $gh/$lb ..."
-      push_branch "$gh" "$lb" || failures=$((failures+1))
-    done
-  else
-    echo "  warning: no GitHub remote found, skipping GitHub push" >&2
+  mapfile -t remotes < <(all_remotes)
+  if [ "${#remotes[@]}" -eq 0 ]; then
+    echo "  warning: no origin/GitHub remote found, nothing to push to" >&2
+    return 1
   fi
 
-  if has_remote origin; then
-    echo "  push origin/$branch ..."
-    push_branch origin "$branch" || failures=$((failures+1))
-  fi
+  for lb in $(local_branches); do
+    if ! pre_pull_branch "$lb" "${remotes[@]}"; then
+      echo "  skipping push of $lb: behind a remote and pull declined/failed" >&2
+      failures=$((failures+1))
+      continue
+    fi
+    for remote in "${remotes[@]}"; do
+      echo "  push $remote/$lb ..."
+      push_branch "$remote" "$lb" || failures=$((failures+1))
+    done
+  done
   return $(( failures > 0 ))
 }
 
@@ -276,20 +319,62 @@ cmd_push() {
   return "$rc"
 }
 
+# Ask once which remote(s) to pull from; sets PULL_SPEC. No terminal/EOF
+# (or just pressing Enter) defaults to both. An explicit argument
+# (origin|github|both|<remote name>) skips the prompt entirely.
+ask_pull_source() {
+  [ -n "$PULL_SPEC" ] && return 0
+  local ans=""
+  local prompt='Pull from: [b]oth origin(Intra)+GitHub (default), [o]rigin only, [g]itHub only? [b/o/g] '
+  if [ -t 0 ]; then
+    printf '%s' "$prompt" >&2
+    IFS= read -r ans || ans=""
+  elif [ -p /dev/stdin ] || [ -f /dev/stdin ]; then
+    printf '%s' "$prompt" >&2
+    IFS= read -r ans || ans=""
+  elif (exec 3</dev/tty) 2>/dev/null; then
+    printf '%s' "$prompt" >/dev/tty
+    IFS= read -r ans </dev/tty || ans=""
+  fi
+  ans="${ans//[[:space:]]/}"
+  case "$ans" in
+    o|origin|intra) PULL_SPEC="origin" ;;
+    g|github)       PULL_SPEC="github" ;;
+    "")             PULL_SPEC="both" ;;
+    *)              PULL_SPEC="$ans" ;;  # both/all or an explicit remote name
+  esac
+}
+
 cmd_pull() {
   MODE="interactive"
   parse_target "$@"
-  local rc=0 r b remote targets=()
+  # First remaining word (if any) is the remote spec; rest is ignored.
+  PULL_SPEC="${MSG_STRING%%[[:space:]]*}"
+  PULL_SPEC="${PULL_SPEC//[[:space:]]/}"
+  local rc=0 r b remote targets=() remotes=()
   mapfile -t targets < <(target_or_all)
+  ask_pull_source
   for r in "${targets[@]}"; do
     cd "$r" || { rc=1; continue; }
     b=$(cur_branch)
     if [ -z "$b" ]; then echo "== $r: detached HEAD, skipped"; rc=1; continue; fi
     echo "== $(basename "$r") [$b]"
     if is_dirty; then echo "  skipping: uncommitted changes (commit first)"; rc=1; continue; fi
-    if has_remote origin; then remote=origin; else remote=$(github_remote); fi
-    [ -n "$remote" ] || { echo "  no remote to pull from"; rc=1; continue; }
-    pull_branch "$remote" "$b" || rc=1
+    mapfile -t remotes < <(select_remotes "$PULL_SPEC")
+    if [ "${#remotes[@]}" -eq 0 ]; then
+      echo "  no matching remote to pull from (spec: ${PULL_SPEC:-both})" >&2; rc=1; continue
+    fi
+    for remote in "${remotes[@]}"; do
+      git fetch -q "$remote" >/dev/null 2>&1 || echo "  warning: fetch $remote failed" >&2
+    done
+    # Every local branch, from every selected remote -- not just the current
+    # branch from one remote (that missed e.g. teammate commits pushed only
+    # to Intra on a non-current branch).
+    for b in $(local_branches); do
+      for remote in "${remotes[@]}"; do
+        pull_branch "$remote" "$b" || rc=1
+      done
+    done
   done
   return "$rc"
 }
@@ -297,21 +382,29 @@ cmd_pull() {
 cmd_status() {
   MODE="interactive"
   parse_target "$@"
-  local r b gh lb ahead dirty_n targets=()
+  local r b lb remote dirty_n targets=() remotes=()
   mapfile -t targets < <(target_or_all)
   for r in "${targets[@]}"; do
     cd "$r" || continue
+    mapfile -t remotes < <(all_remotes)
+    # Refresh remote-tracking refs first, so ahead/behind is not stale
+    # (e.g. teammate commits that exist only on Intra).
+    for remote in "${remotes[@]}"; do
+      git fetch -q "$remote" >/dev/null 2>&1 || true
+    done
     b=$(cur_branch); [ -n "$b" ] || b="(detached)"
     dirty_n=$(git status --porcelain 2>/dev/null | wc -l)
-    gh=$(github_remote)
     echo "== $r"
-    echo "   branch: $b   dirty files: $dirty_n   github remote: ${gh:-none}"
+    echo "   branch: $b   dirty files: $dirty_n   remotes: ${remotes[*]:-none}"
     for lb in $(local_branches); do
       local line="   $lb"
-      [ -n "$gh" ] && git rev-parse --verify -q "$gh/$lb" >/dev/null 2>&1 \
-        && line="$line  ahead-of-github:$(git rev-list --count "$gh/$lb..$lb" 2>/dev/null) behind:$(git rev-list --count "$lb..$gh/$lb" 2>/dev/null)"
-      has_remote origin && git rev-parse --verify -q "origin/$lb" >/dev/null 2>&1 \
-        && line="$line  ahead-of-origin:$(git rev-list --count "origin/$lb..$lb" 2>/dev/null)"
+      for remote in "${remotes[@]}"; do
+        if git rev-parse --verify -q "$remote/$lb" >/dev/null 2>&1; then
+          line="$line  $remote:ahead=$(git rev-list --count "$remote/$lb..$lb" 2>/dev/null) behind=$(git rev-list --count "$lb..$remote/$lb" 2>/dev/null)"
+        else
+          line="$line  $remote:not-pushed"
+        fi
+      done
       printf '%s\n' "$line"
     done
   done

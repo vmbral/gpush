@@ -16,12 +16,17 @@ gpush "fix push_swap segfault"   # same, with your commit message
 ## Features
 
 - **One command does add + commit + push** for every tracked repo.
-- **Pushes all branches to GitHub** (not just the current one), and the
-  current branch to `origin` (e.g. your school repo).
-- **Asks before pulling:** if a push is rejected because the remote has new
-  commits, gpush asks `Pull (rebase) now? [y/N]` per branch, rebases, and
-  retries the push. On rebase conflicts it aborts cleanly and reports the
-  failure instead of leaving you mid-rebase.
+- **Pushes all branches to every remote** — `origin` (e.g. your school
+  repo) *and* GitHub (not just the current branch to `origin`).
+- **Asks before pulling:** before pushing a branch, gpush fetches both
+  remotes; if the branch is behind either one (e.g. a teammate pushed only
+  to Intra), it asks `Pull (rebase) now? [y/N]` per branch, rebases, then
+  pushes the updated branch everywhere. A rejected push does the same
+  dance. On rebase conflicts it aborts cleanly and reports the failure
+  instead of leaving you mid-rebase.
+- **`gpush pull` pulls every local branch from both remotes** (or asks
+  `[b]oth / [o]rigin / [g]itHub`; pass `gpush pull origin|github|both`
+  to choose without the prompt).
 - **Auto mode:** in silent/watcher mode there is nobody to ask, so instead
   of prompting it automatically rebases once and retries.
 - **Flexible remotes:** the GitHub remote is the one named `github`, or the
@@ -141,8 +146,11 @@ gpush                        # auto-commit + push tracked repos
 gpush "commit message"       # same, with your message
 gpush commit "msg" ~/path    # one specific repo ("commit" keyword optional)
 gpush push                   # push only, no commit
-gpush pull                   # fetch + pull --rebase current branch
-gpush status                 # branch, dirty files, ahead/behind per remote
+gpush pull                   # fetch + pull --rebase all branches from both
+                             # remotes (asks both/origin/GitHub in a terminal)
+gpush pull origin            # pull from origin (e.g. Intra) only
+gpush pull github            # pull from the GitHub remote only
+gpush status                 # fetch, then branch, dirty, ahead/behind per remote
 gpush track ~/my-project     # start tracking a repo
 gpush untrack ~/my-project   # stop tracking it
 gpush list                   # list tracked repos
@@ -168,19 +176,21 @@ For each tracked repo, `gpush` (and watcher auto-push) does:
 1. **Add + commit** — if there are uncommitted changes, `git add -A` and
    commit. Message: yours (`gpush "msg"`), otherwise
    `auto-push: YYYY-MM-DD HH:MM`.
-2. **Push all branches to the GitHub remote** — branch by branch, so one
-   rejected branch doesn't block the others.
-3. **Push the current branch to `origin`** (if an `origin` remote exists).
-4. **If a push is rejected** (remote has commits you don't have locally):
-   - Interactive use: asks `Pull (rebase) now?` for that branch. On *yes*,
-     it checks out the branch if needed, runs `git pull --rebase`, returns
-     to your original branch, and retries the push once.
-   - Silent watcher mode: rebases automatically once, then retries.
+2. **Sync every branch with every remote** (`origin` and the GitHub
+   remote), branch by branch, so one rejected branch doesn't block the
+   others:
+   - If the branch is behind a remote (e.g. a teammate pushed only to
+     Intra, on any branch — not just your current one), it first asks
+     `Pull (rebase) now?`, rebases, and only then pushes.
+   - Otherwise it pushes the branch to each remote. If a push is still
+     rejected (the remote moved in between), it asks and retries once.
+   - Silent watcher mode: rebases automatically instead of asking.
    - If the rebase conflicts, it aborts (`git rebase --abort`) and reports
      the failure — resolve it manually with normal git commands.
 
 Auto-push only touches repos that actually need it: dirty working tree, or
-commits ahead of `origin` / the GitHub remote on any branch.
+any local branch differing from (ahead of, behind, or not yet pushed to)
+`origin` / the GitHub remote.
 
 ## Watcher / autostart
 

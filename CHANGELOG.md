@@ -3,6 +3,23 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.2.0] - 2026-12-14
+
+### Fixed
+
+- Push/pull only synced the current branch with `origin` (Intra) and the
+  other branches only with GitHub, so commits a teammate pushed only to
+  Intra on a non-current branch (e.g. `naruto`) were never pulled, and
+  local commits on such branches never reached Intra. Now every local
+  branch is synced with every remote (`origin` + GitHub): before pushing,
+  a branch that is behind a remote is pulled (`--rebase`, after asking in
+  interactive mode) and then pushed everywhere.
+- `gpush pull` now fetches and pulls **all** local branches from **both**
+  remotes. With no argument in a terminal it asks
+  `[b]oth / [o]rigin / [g]itHub`; `gpush pull origin|github|both|<remote>`
+  chooses without prompting (non-interactive defaults to both).
+- `gpush status` fetches first and reports ahead *and* behind per remote.
+
 ## [1.1.0] - 2026-12-14
 
 ### Added
