@@ -64,6 +64,21 @@ if [ "$UNINSTALL" -eq 1 ]; then
   exit 0
 fi
 
+# gpush needs bash >= 4 (mapfile). macOS ships bash 3.2 - tell the user how to fix it.
+if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+  echo "error: gpush needs bash >= 4, but this is bash $BASH_VERSION" >&2
+  if [ -n "${TERMUX_VERSION:-}" ]; then
+    echo "  Termux: pkg install bash git" >&2
+  elif [ "$(uname -s)" = "Darwin" ]; then
+    echo "  macOS: brew install bash git  (then make sure Homebrew's bash is first in PATH)" >&2
+  elif [ -n "${WSL_DISTRO_NAME:-}" ]; then
+    echo "  WSL: sudo apt install bash git" >&2
+  else
+    echo "  Install a modern bash with your package manager, e.g.: sudo apt install bash git" >&2
+  fi
+  exit 1
+fi
+
 echo "Installing gpush to $PREFIX ..."
 for f in "${FILES[@]}"; do install_one "$f"; done
 

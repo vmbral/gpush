@@ -34,12 +34,71 @@ gpush "fix push_swap segfault"   # same, with your commit message
 
 ## Install
 
+**Requirements on every platform:** `bash` ≥ 4 and `git`.
+(`install.sh` checks the bash version and tells you how to fix it.)
+
+### Linux (any distro, incl. Raspberry Pi / ChromeOS)
+
 ```bash
-./install.sh                # installs to ~/.local/bin + creates ~/.gpush_repos
-./install.sh --autostart    # also install the login autostart watcher entry
+sudo apt install git bash        # Debian/Ubuntu; other distros: your package manager
+git clone https://github.com/vmbral/gpush.git
+cd gpush
+./install.sh                     # installs to ~/.local/bin + creates ~/.gpush_repos
+./install.sh --autostart         # optional: login watcher (GNOME/desktop autostart)
 ```
 
-Then make sure `~/.local/bin` is in your `PATH` and open a new terminal:
+### Windows — use WSL2 (recommended)
+
+gpush is a bash script, so on Windows run it inside WSL2, not PowerShell/cmd:
+
+```powershell
+wsl --install -d Ubuntu          # in PowerShell, once; then open Ubuntu
+```
+
+```bash
+# inside Ubuntu (WSL)
+sudo apt install git bash
+git clone https://github.com/vmbral/gpush.git
+cd gpush && ./install.sh
+```
+
+Note: inside WSL you need your own SSH keys for GitHub/school
+(`ssh-keygen`, add the public key on GitHub) — Windows' keys are separate.
+Git Bash (from git-scm.com) generally works too, but WSL2 is the supported path.
+
+### macOS
+
+macOS ships bash 3.2, which is **too old** for gpush (`mapfile`). Install a
+modern bash with Homebrew first; `install.sh` will refuse otherwise:
+
+```bash
+brew install bash git            # https://brew.sh if brew is missing
+# make sure brew's bash wins over /bin/bash:
+echo $PATH | grep -q "/opt/homebrew/bin\|/usr/local/bin" && echo OK
+git clone https://github.com/vmbral/gpush.git
+cd gpush && ./install.sh         # no --autostart on macOS (that's Linux/GNOME)
+bash --version                   # confirm it prints 4.x or 5.x
+```
+
+### Android — Termux
+
+```bash
+pkg install git bash
+git clone https://github.com/vmbral/gpush.git
+cd gpush
+./install.sh --prefix="$PREFIX/bin"   # Termux puts commands in $PREFIX/bin
+gpush track ~/my-project              # set git identity once: git config --global user.name/email
+```
+
+(No autostart/watcher desktop entry on Termux.)
+
+### Other systems (FreeBSD, etc.)
+
+Same as Linux: install `bash` ≥ 4 and `git` with your package manager
+(e.g. `pkg install bash git`), then `./install.sh`. Skip `--autostart`
+unless your desktop supports `~/.config/autostart`.
+
+Then make sure the install prefix is in your `PATH` and open a new terminal:
 
 ```bash
 echo $PATH | grep -q "$HOME/.local/bin" && echo OK || echo "add ~/.local/bin to PATH"
