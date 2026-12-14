@@ -3,6 +3,23 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.2.1] - 2026-12-14
+
+### Fixed
+
+- **Merge/sync only ever happened against GitHub**, and when GitHub and
+  `origin` (Intra) had both moved, sequential `pull --rebase` from each
+  remote ping-ponged forever: rebasing onto the second remote rewrote
+  commits that came from the first, making the first remote
+  non-fast-forward again — the remotes stayed diverged (same content,
+  different history) and never converged.
+- Sync now incorporates **both** remotes per branch: fast-forward when
+  possible, rebase only when every remote tip is already an ancestor of
+  the target tip (only unpublished commits are rewritten), and merge
+  otherwise (preserves every published commit). One converged tip is
+  then pushed to all remotes. Push-rejection retries also sync from all
+  remotes, not just the rejected one.
+
 ## [1.2.0] - 2026-12-14
 
 ### Fixed

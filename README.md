@@ -18,12 +18,14 @@ gpush "fix push_swap segfault"   # same, with your commit message
 - **One command does add + commit + push** for every tracked repo.
 - **Pushes all branches to every remote** — `origin` (e.g. your school
   repo) *and* GitHub (not just the current branch to `origin`).
-- **Asks before pulling:** before pushing a branch, gpush fetches both
+- **Asks before syncing:** before pushing a branch, gpush fetches both
   remotes; if the branch is behind either one (e.g. a teammate pushed only
-  to Intra), it asks `Pull (rebase) now? [y/N]` per branch, rebases, then
-  pushes the updated branch everywhere. A rejected push does the same
-  dance. On rebase conflicts it aborts cleanly and reports the failure
-  instead of leaving you mid-rebase.
+  to Intra, or only to GitHub), it asks per branch and syncs from **both**
+  remotes — fast-forward / rebase when safe, merge when the remotes have
+  diverged from each other (a plain rebase onto the second remote would
+  rewrite commits from the first and the remotes would never converge).
+  A rejected push does the same sync from all remotes. On conflicts it
+  aborts cleanly and reports the failure instead of leaving you mid-rebase.
 - **`gpush pull` pulls every local branch from both remotes** (or asks
   `[b]oth / [o]rigin / [g]itHub`; pass `gpush pull origin|github|both`
   to choose without the prompt).
@@ -180,8 +182,10 @@ For each tracked repo, `gpush` (and watcher auto-push) does:
    remote), branch by branch, so one rejected branch doesn't block the
    others:
    - If the branch is behind a remote (e.g. a teammate pushed only to
-     Intra, on any branch — not just your current one), it first asks
-     `Pull (rebase) now?`, rebases, and only then pushes.
+     Intra, or only to GitHub, on any branch — not just your current one),
+     it first asks, syncs that branch from **all** remotes (fast-forward,
+     safe rebase, or merge when the remotes diverged from each other),
+     and only then pushes.
    - Otherwise it pushes the branch to each remote. If a push is still
      rejected (the remote moved in between), it asks and retries once.
    - Silent watcher mode: rebases automatically instead of asking.

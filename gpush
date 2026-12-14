@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # gpush - add/commit/push tracked repos.
-# Pushes ALL branches to ALL remotes (origin/school + GitHub), after pulling
-# (rebase) any branch that is behind a remote. If a push is rejected because
-# the remote moved, it asks before pulling (rebase).
+# Pushes ALL branches to ALL remotes (origin/school + GitHub), after syncing
+# (pull --rebase/merge) any branch that is behind a remote. If a push is
+# rejected because a remote moved, it asks before syncing from all remotes.
 
 REPOS_FILE="${GPUSH_REPOS_FILE:-$HOME/.gpush_repos}"
 MODE="interactive"   # interactive | silent | ask
@@ -18,7 +18,8 @@ Usage:
                               Same as above ("commit" keyword optional)
   gpush push [repo-path]      Push only (no commit): all branches to origin
                               (school) and to the GitHub remote
-  gpush pull [remote] [path]  Fetch + pull --rebase ALL local branches.
+  gpush pull [remote] [path]  Fetch + sync (pull --rebase/merge) ALL local
+                              branches from both remotes (GitHub + Intra).
                               Remote: both (default) | origin | github | a
                               remote name. With no remote argument in a
                               terminal it asks: both / origin / GitHub.
@@ -80,11 +81,11 @@ ask_yes_no() {
 pull_decision() {
   local remote="$1" branch="$2"
   if [ "$MODE" = "silent" ]; then
-    echo "  $remote/$branch moved: auto-pull (rebase) in silent mode..."
+    echo "  $remote/$branch moved: auto-sync (pull/merge) in silent mode..."
     return 0
   fi
   local rc=0
-  ask_yes_no "  Push to $remote/$branch rejected (remote has new commits). Pull (rebase) now?" || rc=$?
+  ask_yes_no "  $remote/$branch has new commits. Sync $branch from it now?" || rc=$?
   if [ "$rc" -eq 2 ]; then
     echo "  (no terminal to ask, auto-pull rebase...)"
     return 0
@@ -143,54 +144,76 @@ needs_work() {
   return 1
 }
 
-# Pull (rebase) one branch from one remote. Checks the branch out first if
-# needed, and always returns to the original branch. Aborts cleanly on conflict.
-pull_branch() {
-  local remote="$1" branch="$2" orig rc=0 switched=0
+# Incorporate the selected remotes' tips of one branch into the local
+# branch: sync_branch <branch> <prompt:0|1> <remote>...
+# Checks the branch out if needed and always returns to the original branch.
+# NOT a plain rebase per remote: rebasing onto remote B rewrites commits
+# that came from remote A (already pushed there), so pushing to A becomes
+# non-fast-forward, and rebasing back ping-pongs forever leaving the
+# remotes diverged. Per missing tip instead: fast-forward if possible;
+# rebase only when every selected remote tip is an ancestor of that tip
+# (then only unpublished commits are rewritten); merge otherwise (merging
+# preserves every published commit, so both remotes accept the result).
+# Returns 1 on conflict/decline/dirty -- caller must not push the branch.
+sync_branch() {
+  local branch="$1" prompt="$2"; shift 2
+  local orig rc=0 switched=0 missing=0 remote tip local_tip entry rname mtip t allanc
+  local -a tips=()
   orig=$(cur_branch); [ -n "$orig" ] || return 1
+  local_tip=$(git rev-parse -q --verify "$branch^{commit}" 2>/dev/null) || return 1
+  for remote in "$@"; do
+    git fetch -q "$remote" >/dev/null 2>&1 || true
+    tip=$(git rev-parse -q --verify "$remote/$branch^{commit}" 2>/dev/null) || continue
+    tips+=("$remote:$tip")
+    git merge-base --is-ancestor "$tip" "$local_tip" || missing=1
+  done
+  [ "$missing" -eq 0 ] && return 0
+  if is_dirty; then echo "  cannot sync $branch: uncommitted changes" >&2; return 1; fi
   if [ "$branch" != "$orig" ]; then
-    if is_dirty; then echo "  cannot pull $branch: uncommitted changes" >&2; return 1; fi
     git checkout -q "$branch" || return 1
     switched=1
   fi
-  GIT_EDITOR=true git pull --rebase -q "$remote" "$branch" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    git rebase --abort >/dev/null 2>&1
-    echo "  pull --rebase $remote/$branch failed (conflict?), aborted." >&2
-  fi
+  for entry in "${tips[@]}"; do
+    rname="${entry%%:*}"; mtip="${entry#*:}"
+    git merge-base --is-ancestor "$mtip" HEAD && continue
+    if [ "$prompt" = "1" ] && ! pull_decision "$rname" "$branch"; then rc=1; break; fi
+    if git merge-base --is-ancestor HEAD "$mtip"; then
+      git merge -q --ff-only "$mtip" || rc=1
+    else
+      allanc=1
+      for t in "${tips[@]}"; do
+        git merge-base --is-ancestor "${t#*:}" "$mtip" || { allanc=0; break; }
+      done
+      if [ "$allanc" = "1" ]; then
+        GIT_EDITOR=true git rebase -q "$mtip" || { git rebase --abort >/dev/null 2>&1; rc=1; }
+      else
+        git merge -q --no-edit "$mtip" || { git merge --abort >/dev/null 2>&1; rc=1; }
+      fi
+    fi
+    if [ "$rc" -ne 0 ]; then
+      echo "  sync $branch from $rname failed (conflict?), aborted." >&2
+      break
+    fi
+  done
   [ "$switched" -eq 1 ] && git checkout -q "$orig" >/dev/null 2>&1
   return "$rc"
 }
 
-# Fetch each remote; if branch is behind one (e.g. teammate pushed only to
-# Intra), pull --rebase from it first. Returns 1 if behind and the pull was
-# declined/failed -- caller must not push that (stale) branch anywhere.
-pre_pull_branch() {
-  local branch="$1"; shift
-  local remote
-  for remote in "$@"; do
-    git fetch -q "$remote" "$branch" >/dev/null 2>&1 || true
-    if git rev-parse --verify -q "$remote/$branch" >/dev/null 2>&1 \
-       && [ -n "$(git log "$branch..$remote/$branch" --oneline 2>/dev/null)" ]; then
-      pull_decision "$remote" "$branch" || return 1
-      pull_branch "$remote" "$branch" || return 1
-    fi
-  done
-}
-
-# Push one branch; on rejection ask/auto-pull then retry once.
+# Push one branch; on rejection sync from ALL remotes (not just the pushed
+# one -- merging only from GitHub is what left Intra commits unseen), retry once.
+# Usage: push_branch <remote-to-push> <branch> <all-remotes...>
 push_branch() {
-  local remote="$1" branch="$2" out rc=0
+  local remote="$1" branch="$2"; shift 2
+  local out rc=0
   out=$(git push "$remote" "$branch" 2>&1) || rc=$?
   if [ "$rc" -eq 0 ]; then
     printf '%s\n' "$out" | tail -1
     return 0
   fi
-  git fetch -q "$remote" "$branch" >/dev/null 2>&1
+  git fetch -q "$remote" >/dev/null 2>&1 || true
   if git rev-parse --verify -q "$remote/$branch" >/dev/null 2>&1 \
      && [ -n "$(git log "$branch..$remote/$branch" --oneline 2>/dev/null)" ]; then
-    if pull_decision "$remote" "$branch"; then
-      pull_branch "$remote" "$branch" || { printf '%s\n' "$out"; return 1; }
+    if sync_branch "$branch" 1 "$@"; then
       out=$(git push "$remote" "$branch" 2>&1) && { printf '%s\n' "$out" | tail -1; return 0; } || rc=$?
     fi
   fi
@@ -233,14 +256,14 @@ process_repo() {
   fi
 
   for lb in $(local_branches); do
-    if ! pre_pull_branch "$lb" "${remotes[@]}"; then
-      echo "  skipping push of $lb: behind a remote and pull declined/failed" >&2
+    if ! sync_branch "$lb" 1 "${remotes[@]}"; then
+      echo "  skipping push of $lb: behind a remote and sync declined/failed" >&2
       failures=$((failures+1))
       continue
     fi
     for remote in "${remotes[@]}"; do
       echo "  push $remote/$lb ..."
-      push_branch "$remote" "$lb" || failures=$((failures+1))
+      push_branch "$remote" "$lb" "${remotes[@]}" || failures=$((failures+1))
     done
   done
   return $(( failures > 0 ))
@@ -364,16 +387,11 @@ cmd_pull() {
     if [ "${#remotes[@]}" -eq 0 ]; then
       echo "  no matching remote to pull from (spec: ${PULL_SPEC:-both})" >&2; rc=1; continue
     fi
-    for remote in "${remotes[@]}"; do
-      git fetch -q "$remote" >/dev/null 2>&1 || echo "  warning: fetch $remote failed" >&2
-    done
-    # Every local branch, from every selected remote -- not just the current
-    # branch from one remote (that missed e.g. teammate commits pushed only
-    # to Intra on a non-current branch).
+    # Every local branch, synced from every selected remote (both GitHub
+    # and Intra/origin by default) -- not just the current branch from one
+    # remote, which missed teammate commits pushed only to the other side.
     for b in $(local_branches); do
-      for remote in "${remotes[@]}"; do
-        pull_branch "$remote" "$b" || rc=1
-      done
+      sync_branch "$b" 0 "${remotes[@]}" || rc=1
     done
   done
   return "$rc"
