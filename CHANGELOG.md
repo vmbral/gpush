@@ -3,6 +3,21 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.1.0] - 2026-12-14
+
+### Added
+
+- `get-gpush.sh` — one-script install for every platform:
+  `curl -fsSL https://raw.githubusercontent.com/vmbral/gpush/main/get-gpush.sh | bash`
+  (Linux, macOS, WSL2, Termux; `wget` fallback, Termux prefix auto-detected).
+- README install section for Linux, Windows (WSL2), macOS, Termux/Android,
+  and other systems.
+
+### Changed
+
+- `install.sh` now refuses bash < 4 with a platform-specific fix hint
+  (stock macOS bash 3.2 is too old for gpush).
+
 ## [1.0.0] - 2026-12-14
 
 ### Added

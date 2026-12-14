@@ -35,7 +35,26 @@ gpush "fix push_swap segfault"   # same, with your commit message
 ## Install
 
 **Requirements on every platform:** `bash` ≥ 4 and `git`.
-(`install.sh` checks the bash version and tells you how to fix it.)
+(`get-gpush.sh` / `install.sh` check the bash version and tell you how to fix it.)
+
+### Quick install — one script, every platform
+
+In a terminal (Linux, macOS, WSL2, or Termux — on Windows use your WSL Ubuntu terminal):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vmbral/gpush/main/get-gpush.sh | bash
+```
+
+This downloads the latest gpush and installs it (`~/.local/bin`, or
+`$PREFIX/bin` on Termux), and creates `~/.gpush_repos` if missing.
+Add `--autostart` (Linux desktops) like this:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vmbral/gpush/main/get-gpush.sh | bash -s -- --autostart
+```
+
+No `curl`? The script falls back to `wget`. Prefer doing it manually?
+Use the `git clone` + `./install.sh` method for your platform below.
 
 ### Linux (any distro, incl. Raspberry Pi / ChromeOS)
 
