@@ -1,0 +1,368 @@
+#!/usr/bin/env bash
+# gpush - add/commit/push tracked repos.
+# Pushes ALL branches to the GitHub remote, current branch to origin (school).
+# If a push is rejected because the remote moved, it asks before pulling (rebase).
+
+REPOS_FILE="${GPUSH_REPOS_FILE:-$HOME/.gpush_repos}"
+MODE="interactive"   # interactive | silent | ask
+EXPLICIT_MSG=""
+
+usage() {
+  cat <<'EOF'
+Usage:
+  gpush                       Auto: add + commit (timestamped) + push tracked repos
+  gpush "commit message"      Same, but commit with your message
+  gpush commit [message] [repo-path]
+                              Same as above ("commit" keyword optional)
+  gpush push [repo-path]      Push only (no commit): all branches to GitHub,
+                              current branch to origin
+  gpush pull [repo-path]      Fetch + pull --rebase current branch
+  gpush status [repo-path]    Show branch, dirty files, ahead/behind per remote
+  gpush track <path>...       Add repo(s) to ~/.gpush_repos
+  gpush untrack <path>        Remove repo from ~/.gpush_repos
+  gpush list                  List tracked repos
+  gpush auto --silent|--ask   Watcher mode (used by gpush-watcher.sh)
+  gpush --help
+
+Push rejected (remote has new commits)? gpush asks "pull (rebase) now?"
+In --silent mode it rebases automatically instead of asking.
+The GitHub remote is the one named "github", else the first remote whose
+URL contains "github" (github.com or the github-personal SSH alias), so
+repos with a differently-named GitHub remote
+(e.g. "pro-1") also work. Repos without an "origin" remote skip that step.
+EOF
+}
+
+die_repos() {
+  [ -f "$REPOS_FILE" ] || { echo "gpush: no repos file ($REPOS_FILE). Use: gpush track <path>" >&2; exit 1; }
+}
+
+tracked_repos() {
+  die_repos
+  while IFS= read -r r; do
+    [ -n "$r" ] && [ -d "$r" ] && [ -e "$r/.git" ] && printf '%s\n' "$r"
+  done < "$REPOS_FILE"
+}
+
+is_repo_path() { [ -n "$1" ] && { [ -d "$1/.git" ] || [ -f "$1/.git" ]; }; }
+
+# --- prompting ---------------------------------------------------------------
+# Returns 0 = yes, 1 = no, 2 = cannot ask (no terminal / EOF).
+# Preference: tty stdin, then piped stdin, then /dev/tty.
+ask_yes_no() {
+  local ans=""
+  if [ -t 0 ]; then
+    printf '%s [y/N] ' "$1" >&2
+    IFS= read -r ans || return 2
+  elif [ -p /dev/stdin ] || [ -f /dev/stdin ]; then
+    printf '%s [y/N] ' "$1" >&2
+    IFS= read -r ans || return 2
+  elif (exec 3</dev/tty) 2>/dev/null; then
+    printf '%s [y/N] ' "$1" >/dev/tty
+    IFS= read -r ans </dev/tty || return 2
+  else
+    return 2
+  fi
+  case "$ans" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+# Pull decision on rejected push: 0 = pull, 1 = skip.
+# silent -> always pull (rebase). interactive/ask -> ask; if asking is
+# impossible (no terminal), fall back to pulling.
+pull_decision() {
+  local remote="$1" branch="$2"
+  if [ "$MODE" = "silent" ]; then
+    echo "  $remote/$branch moved: auto-pull (rebase) in silent mode..."
+    return 0
+  fi
+  local rc=0
+  ask_yes_no "  Push to $remote/$branch rejected (remote has new commits). Pull (rebase) now?" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    echo "  (no terminal to ask, auto-pull rebase...)"
+    return 0
+  fi
+  return "$rc"
+}
+
+# --- repo helpers --------------------------------------------------------------
+cur_branch() { git symbolic-ref --short HEAD 2>/dev/null; }
+is_dirty()   { [ -n "$(git status --porcelain 2>/dev/null)" ]; }
+local_branches() { git for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null; }
+
+has_remote() { git remote get-url "$1" >/dev/null 2>&1; }
+
+github_remote() {
+  if has_remote github; then printf 'github\n'; return; fi
+  local r url
+  for r in $(git remote 2>/dev/null); do
+    url=$(git remote get-url "$r" 2>/dev/null)
+    case "$url" in *github*) printf '%s\n' "$r"; return ;; esac
+  done
+}
+
+# 0 if working tree dirty OR any branch ahead of its remote / not yet pushed.
+needs_work() {
+  is_dirty && return 0
+  local b gh lb
+  b=$(cur_branch); [ -n "$b" ] || return 1
+  if has_remote origin && git rev-parse --verify -q "origin/$b" >/dev/null 2>&1; then
+    [ -n "$(git log "origin/$b..$b" --oneline 2>/dev/null)" ] && return 0
+  fi
+  gh=$(github_remote)
+  if [ -n "$gh" ]; then
+    for lb in $(local_branches); do
+      if git rev-parse --verify -q "$gh/$lb" >/dev/null 2>&1; then
+        [ -n "$(git log "$gh/$lb..$lb" --oneline 2>/dev/null)" ] && return 0
+      else
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+# Pull (rebase) one branch from one remote. Checks the branch out first if
+# needed, and always returns to the original branch. Aborts cleanly on conflict.
+pull_branch() {
+  local remote="$1" branch="$2" orig rc=0 switched=0
+  orig=$(cur_branch); [ -n "$orig" ] || return 1
+  if [ "$branch" != "$orig" ]; then
+    if is_dirty; then echo "  cannot pull $branch: uncommitted changes" >&2; return 1; fi
+    git checkout -q "$branch" || return 1
+    switched=1
+  fi
+  GIT_EDITOR=true git pull --rebase -q "$remote" "$branch" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    git rebase --abort >/dev/null 2>&1
+    echo "  pull --rebase $remote/$branch failed (conflict?), aborted." >&2
+  fi
+  [ "$switched" -eq 1 ] && git checkout -q "$orig" >/dev/null 2>&1
+  return "$rc"
+}
+
+# Push one branch; on rejection ask/auto-pull then retry once.
+push_branch() {
+  local remote="$1" branch="$2" out rc=0
+  out=$(git push "$remote" "$branch" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    printf '%s\n' "$out" | tail -1
+    return 0
+  fi
+  git fetch -q "$remote" "$branch" >/dev/null 2>&1
+  if git rev-parse --verify -q "$remote/$branch" >/dev/null 2>&1 \
+     && [ -n "$(git log "$branch..$remote/$branch" --oneline 2>/dev/null)" ]; then
+    if pull_decision "$remote" "$branch"; then
+      pull_branch "$remote" "$branch" || { printf '%s\n' "$out"; return 1; }
+      out=$(git push "$remote" "$branch" 2>&1) && { printf '%s\n' "$out" | tail -1; return 0; } || rc=$?
+    fi
+  fi
+  printf '%s\n' "$out"
+  return 1
+}
+
+commit_if_dirty() {
+  local msg="$1"
+  is_dirty || return 0
+  git add -A || return 1
+  if git commit -q -m "$msg"; then
+    echo "  committed: $msg"
+  else
+    echo "  commit failed (nothing staged?)" >&2
+    return 1
+  fi
+}
+
+# Core: [commit] + push all branches to GitHub remote + current branch to origin.
+process_repo() {
+  local repo="$1" msg="$2" do_commit="$3" gh branch failures=0 lb
+  cd "$repo" || return 1
+  branch=$(cur_branch)
+  if [ -z "$branch" ]; then echo "== $repo: detached HEAD, skipped"; return 1; fi
+  echo "== $(basename "$repo") [$branch] $repo"
+
+  if [ "$do_commit" = "1" ] && is_dirty; then
+    commit_if_dirty "$msg" || failures=$((failures+1))
+  elif is_dirty; then
+    echo "  warning: uncommitted changes (push-only mode, not committing)"
+  fi
+
+  gh=$(github_remote)
+  if [ -n "$gh" ]; then
+    for lb in $(local_branches); do
+      echo "  push $gh/$lb ..."
+      push_branch "$gh" "$lb" || failures=$((failures+1))
+    done
+  else
+    echo "  warning: no GitHub remote found, skipping GitHub push" >&2
+  fi
+
+  if has_remote origin; then
+    echo "  push origin/$branch ..."
+    push_branch origin "$branch" || failures=$((failures+1))
+  fi
+  return $(( failures > 0 ))
+}
+
+auto_msg() { printf 'auto-push: %s\n' "$(date '+%Y-%m-%d %H:%M')"; }
+
+resolve_msg() {
+  # `gpush "message"` uses it, plain `gpush` (and watcher modes) auto-commit.
+  if [ -n "$EXPLICIT_MSG" ]; then printf '%s' "$EXPLICIT_MSG"; return; fi
+  auto_msg
+}
+
+# --- commands ------------------------------------------------------------------
+cmd_auto() {
+  MODE="${1:-silent}"
+  MODE="${MODE#--}"; [ "$MODE" = "silent" ] || [ "$MODE" = "ask" ] || MODE="silent"
+  local repos=() targets=() r names=""
+  mapfile -t repos < <(tracked_repos)
+  for r in "${repos[@]}"; do
+    ( cd "$r" 2>/dev/null && needs_work ) && targets+=("$r")
+  done
+  repos=("${targets[@]}")
+  [ "${#repos[@]}" -eq 0 ] && return 0
+
+  if [ "$MODE" = "ask" ]; then
+    command -v zenity >/dev/null 2>&1 || return 0
+    for r in "${repos[@]}"; do names="$names $(basename "$r")"; done
+    export DISPLAY="${DISPLAY:-:0}"
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+    zenity --question --title="9:00 PM Git Push" \
+      --text="Commit and push changes in:$names\nto school repo and all branches to GitHub?" \
+      --width=360 >/dev/null 2>&1 || return 0
+  fi
+  local msg rc=0
+  msg=$(resolve_msg)
+  for r in "${repos[@]}"; do process_repo "$r" "$msg" 1 || rc=1; done
+  return "$rc"
+}
+
+# Parse optional trailing repo path for commit/push/pull/status.
+# Sets TARGET_REPO ("" = all tracked) and MSG_STRING (remaining args joined).
+parse_target() {
+  TARGET_REPO=""; MSG_STRING=""
+  if [ "$#" -gt 0 ]; then
+    local last="${@: -1}"
+    if is_repo_path "$last"; then
+      TARGET_REPO=$(cd "$last" && pwd)
+      if [ "$#" -gt 1 ]; then set -- "${@:1:$#-1}"; else set --; fi
+    fi
+  fi
+  MSG_STRING="$*"
+}
+
+target_or_all() {
+  if [ -n "$TARGET_REPO" ]; then printf '%s\n' "$TARGET_REPO"; else tracked_repos; fi
+}
+
+cmd_commit() {
+  MODE="interactive"
+  parse_target "$@"
+  EXPLICIT_MSG="$MSG_STRING"
+  local msg rc=0 r targets=()
+  msg=$(resolve_msg)
+  mapfile -t targets < <(target_or_all)
+  for r in "${targets[@]}"; do process_repo "$r" "$msg" 1 || rc=1; done
+  return "$rc"
+}
+
+cmd_push() {
+  MODE="interactive"
+  parse_target "$@"
+  local rc=0 r targets=()
+  mapfile -t targets < <(target_or_all)
+  for r in "${targets[@]}"; do process_repo "$r" "" 0 || rc=1; done
+  return "$rc"
+}
+
+cmd_pull() {
+  MODE="interactive"
+  parse_target "$@"
+  local rc=0 r b remote targets=()
+  mapfile -t targets < <(target_or_all)
+  for r in "${targets[@]}"; do
+    cd "$r" || { rc=1; continue; }
+    b=$(cur_branch)
+    if [ -z "$b" ]; then echo "== $r: detached HEAD, skipped"; rc=1; continue; fi
+    echo "== $(basename "$r") [$b]"
+    if is_dirty; then echo "  skipping: uncommitted changes (commit first)"; rc=1; continue; fi
+    if has_remote origin; then remote=origin; else remote=$(github_remote); fi
+    [ -n "$remote" ] || { echo "  no remote to pull from"; rc=1; continue; }
+    pull_branch "$remote" "$b" || rc=1
+  done
+  return "$rc"
+}
+
+cmd_status() {
+  MODE="interactive"
+  parse_target "$@"
+  local r b gh lb ahead dirty_n targets=()
+  mapfile -t targets < <(target_or_all)
+  for r in "${targets[@]}"; do
+    cd "$r" || continue
+    b=$(cur_branch); [ -n "$b" ] || b="(detached)"
+    dirty_n=$(git status --porcelain 2>/dev/null | wc -l)
+    gh=$(github_remote)
+    echo "== $r"
+    echo "   branch: $b   dirty files: $dirty_n   github remote: ${gh:-none}"
+    for lb in $(local_branches); do
+      local line="   $lb"
+      [ -n "$gh" ] && git rev-parse --verify -q "$gh/$lb" >/dev/null 2>&1 \
+        && line="$line  ahead-of-github:$(git rev-list --count "$gh/$lb..$lb" 2>/dev/null) behind:$(git rev-list --count "$lb..$gh/$lb" 2>/dev/null)"
+      has_remote origin && git rev-parse --verify -q "origin/$lb" >/dev/null 2>&1 \
+        && line="$line  ahead-of-origin:$(git rev-list --count "origin/$lb..$lb" 2>/dev/null)"
+      printf '%s\n' "$line"
+    done
+  done
+}
+
+cmd_track() {
+  die_repos
+  local rc=0 p abs
+  for p in "$@"; do
+    if is_repo_path "$p"; then
+      abs=$(cd "$p" && pwd)
+      if grep -qxF "$abs" "$REPOS_FILE"; then
+        echo "already tracked: $abs"
+      else
+        printf '%s\n' "$abs" >> "$REPOS_FILE"
+        echo "tracking: $abs"
+      fi
+    else
+      echo "not a git repo: $p" >&2; rc=1
+    fi
+  done
+  return "$rc"
+}
+
+cmd_untrack() {
+  die_repos
+  local p abs tmp
+  for p in "$@"; do
+    if is_repo_path "$p"; then abs=$(cd "$p" && pwd); else abs="$p"; fi
+    tmp=$(mktemp)
+    grep -vxF "$abs" "$REPOS_FILE" > "$tmp" || true
+    mv "$tmp" "$REPOS_FILE"
+    echo "untracked: $abs"
+  done
+}
+
+cmd_list() { tracked_repos; }
+
+# --- main ------------------------------------------------------------------------
+# Plain `gpush` = auto-commit + push. `gpush "message"` = same with that message.
+# Subcommands below are extras; `commit` keyword is optional.
+case "${1:-}" in
+  --help|-h|help) usage ;;
+  push)           shift; cmd_push "$@" ;;
+  pull)           shift; cmd_pull "$@" ;;
+  status)         shift; cmd_status "$@" ;;
+  track|add)      shift; cmd_track "$@" ;;
+  untrack|remove) shift; cmd_untrack "$@" ;;
+  list)           cmd_list ;;
+  auto)           shift; cmd_auto "$@" ;;
+  commit)         shift; cmd_commit "$@" ;;
+  "")             cmd_commit ;;
+  *)              cmd_commit "$@" ;;
+esac
