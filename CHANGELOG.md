@@ -3,6 +3,17 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.3.0] - 2026-12-20
+
+### Added
+
+- **Current-directory targeting:** running `gpush` (commit/push/pull/status)
+  inside a repo now acts on **just that repo** — including from a
+  subdirectory of it. Running it outside any repo (e.g. at home) still
+  acts on **all tracked repos**, and watcher **auto mode always acts on
+  all tracked repos** (on logout / at 21:00), wherever it runs from. An
+  explicit repo-path argument always wins over the current directory.
+
 ## [1.2.1] - 2026-12-14
 
 ### Fixed

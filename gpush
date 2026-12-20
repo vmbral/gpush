@@ -12,7 +12,9 @@ PULL_SPEC=""         # pull source: both (default) | origin | github | <remote>
 usage() {
   cat <<'EOF'
 Usage:
-  gpush                       Auto: add + commit (timestamped) + push tracked repos
+  gpush                       Auto: add + commit (timestamped) + push.
+                              Inside a repo: just that repo. Outside one
+                              (e.g. at home): all tracked repos.
   gpush "commit message"      Same, but commit with your message
   gpush commit [message] [repo-path]
                               Same as above ("commit" keyword optional)
@@ -28,8 +30,12 @@ Usage:
   gpush track <path>...       Add repo(s) to ~/.gpush_repos
   gpush untrack <path>        Remove repo from ~/.gpush_repos
   gpush list                  List tracked repos
-  gpush auto --silent|--ask   Watcher mode (used by gpush-watcher.sh)
+  gpush auto --silent|--ask   Watcher mode (used by gpush-watcher.sh):
+                              always all tracked repos, wherever it runs
   gpush --help
+
+An explicit [repo-path] always wins over the current directory. To push
+everything, run gpush from outside any repo (e.g. at home).
 
 Before pushing a branch, gpush fetches origin and the GitHub remote; if the
 branch is behind either one (e.g. a teammate pushed only to Intra), it asks
@@ -304,8 +310,19 @@ cmd_auto() {
   return "$rc"
 }
 
+# Repo containing the cwd (its toplevel), or "" if cwd is not in a repo.
+# $HOME itself never counts: running `gpush` at home means "all tracked".
+cwd_repo() {
+  local top
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || return 0
+  [ "$top" = "$HOME" ] && return 0
+  printf '%s\n' "$top"
+}
+
 # Parse optional trailing repo path for commit/push/pull/status.
-# Sets TARGET_REPO ("" = all tracked) and MSG_STRING (remaining args joined).
+# Sets TARGET_REPO and MSG_STRING (remaining args joined). Target priority:
+# explicit path argument, else the repo containing the cwd (just that repo),
+# else "" = all tracked repos. Auto mode ignores this and always uses all.
 parse_target() {
   TARGET_REPO=""; MSG_STRING=""
   if [ "$#" -gt 0 ]; then
@@ -315,6 +332,7 @@ parse_target() {
       if [ "$#" -gt 1 ]; then set -- "${@:1:$#-1}"; else set --; fi
     fi
   fi
+  [ -z "$TARGET_REPO" ] && TARGET_REPO=$(cwd_repo)
   MSG_STRING="$*"
 }
 

@@ -144,7 +144,9 @@ Uninstall (removes the scripts and autostart entry, keeps `~/.gpush_repos`):
 ## Usage
 
 ```bash
-gpush                        # auto-commit + push tracked repos
+gpush                        # auto-commit + push. Inside a repo: just that
+                             # repo. Outside one (e.g. at home): all tracked.
+                             # Watcher auto mode always does all tracked.
 gpush "commit message"       # same, with your message
 gpush commit "msg" ~/path    # one specific repo ("commit" keyword optional)
 gpush push                   # push only, no commit
@@ -173,7 +175,12 @@ different file.
 
 ## How it works
 
-For each tracked repo, `gpush` (and watcher auto-push) does:
+Target selection: an explicit repo path wins; otherwise, if you run `gpush`
+inside a repo it acts on **just that repo**, and if you run it outside any
+repo (e.g. at home) it acts on **all tracked repos**. Watcher auto mode
+(on logout / 21:00) always acts on all tracked repos.
+
+For each target repo, `gpush` (and watcher auto-push) does:
 
 1. **Add + commit** — if there are uncommitted changes, `git add -A` and
    commit. Message: yours (`gpush "msg"`), otherwise
