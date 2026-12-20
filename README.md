@@ -1,5 +1,7 @@
 # gpush
 
+![CI](https://github.com/vmbral/gpush/actions/workflows/ci.yml/badge.svg)
+
 **Add → commit → push, for all your repos, in one word.**
 
 `gpush` is a small bash tool for people who work on the same project from
@@ -28,16 +30,18 @@ gpush "fix push_swap segfault"   # same, with your commit message
   aborts cleanly and reports the failure instead of leaving you mid-rebase.
 - **`gpush pull` pulls every local branch from both remotes** (or asks
   `[b]oth / [o]rigin / [g]itHub`; pass `gpush pull origin|github|both`
-  to choose without the prompt).
+  to choose without the prompt). Repos with only one remote skip the prompt.
 - **Auto mode:** in silent/watcher mode there is nobody to ask, so instead
-  of prompting it automatically rebases once and retries.
+  of prompting it automatically syncs and pushes.
 - **Flexible remotes:** the GitHub remote is the one named `github`, or the
   first remote whose URL contains `github` (`github.com` or a
   `github-personal` SSH alias). Repos without an `origin` remote simply skip
   the origin step.
-- **Watcher mode (optional):** asks at 21:00 with a zenity dialog, and
-  auto-pushes on logout — so you never lose work by forgetting to push.
-- Only bash + git required (`zenity` is optional, only for the 21:00 dialog).
+- **Watcher mode (optional):** asks once a day at/after 21:00 with a zenity
+  dialog (`GPUSH_ASK_TIME` overrides the time), and auto-pushes on logout —
+  so you never lose work by forgetting to push.
+- Only bash ≥ 4 + git required (`zenity` is optional, only for the daily
+  dialog; `flock` is only needed for the watcher).
 
 ## Install
 
@@ -155,9 +159,11 @@ gpush pull                   # fetch + pull --rebase all branches from both
 gpush pull origin            # pull from origin (e.g. Intra) only
 gpush pull github            # pull from the GitHub remote only
 gpush status                 # fetch, then branch, dirty, ahead/behind per remote
-gpush track ~/my-project     # start tracking a repo
+gpush track ~/my-project     # start tracking a repo (creates the file if missing)
 gpush untrack ~/my-project   # stop tracking it
 gpush list                   # list tracked repos
+gpush --version              # print version
+gpush --help                 # full usage
 ```
 
 ## Configuration
@@ -194,10 +200,13 @@ For each target repo, `gpush` (and watcher auto-push) does:
      safe rebase, or merge when the remotes diverged from each other),
      and only then pushes.
    - Otherwise it pushes the branch to each remote. If a push is still
-     rejected (the remote moved in between), it asks and retries once.
-   - Silent watcher mode: rebases automatically instead of asking.
-   - If the rebase conflicts, it aborts (`git rebase --abort`) and reports
-     the failure — resolve it manually with normal git commands.
+     rejected (the remote moved in between), it syncs from all remotes and
+     pushes every remote again (a resync can move the tip, so remotes
+     already pushed get the new one too).
+   - Silent watcher mode: syncs automatically instead of asking.
+   - If a sync conflict happens, it aborts (`git merge --abort` /
+     `git rebase --abort`) and reports the failure — resolve it manually
+     with normal git commands.
 
 Auto-push only touches repos that actually need it: dirty working tree, or
 any local branch differing from (ahead of, behind, or not yet pushed to)
@@ -208,21 +217,34 @@ any local branch differing from (ahead of, behind, or not yet pushed to)
 `gpush-watcher.sh` (installed by `--autostart` as
 `~/.config/autostart/gpush-watcher.desktop`) stays running after login and:
 
-- at **21:00**, pops up a zenity confirmation listing the repos that need
-  pushing;
+- once a day at/after **21:00** (default; `GPUSH_ASK_TIME=HH:MM` overrides),
+  pops up a zenity confirmation listing the repos that need pushing — it
+  triggers any time after that if the machine was asleep at 21:00, not only
+  during that exact minute;
 - on **logout**, catches the session-end signal and pushes silently.
 
 It calls `gpush-auto.sh`, a thin wrapper around `gpush auto --silent|--ask`,
-so the watcher always uses the current installed `gpush` — no restart needed
-after updating.
+which finds `gpush` next to itself (`--prefix` installs work), so the watcher
+always uses the current installed `gpush` — no restart needed after updating.
 
 Logs go to `~/.gpush.log`.
 
+## Tests
+
+```bash
+bash tests/run-tests.sh
+```
+
+Runs the full suite against local temporary bare repos — no network, no
+global git config, and nothing in your real repos is touched. CI runs it
+plus `bash -n` and `shellcheck` on every push.
+
 ## Requirements
 
-- `bash` and `git`
-- `zenity` (optional — only for the 21:00 confirmation dialog; without it,
+- `bash` ≥ 4 and `git`
+- `zenity` (optional — only for the daily confirmation dialog; without it,
   the `--ask` mode quietly does nothing)
+- `flock` (only for the watcher; part of util-linux on Linux)
 
 ## License
 

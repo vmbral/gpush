@@ -31,6 +31,10 @@ REPOS_FILE="${GPUSH_REPOS_FILE:-$HOME/.gpush_repos}"
 install_one() {
   local f="$1"
   mkdir -p "$PREFIX"
+  if [ "$SRC_DIR/$f" -ef "$PREFIX/$f" ]; then
+    echo "  already in place: $PREFIX/$f"
+    return 0
+  fi
   if [ -e "$PREFIX/$f" ] && ! cmp -s "$SRC_DIR/$f" "$PREFIX/$f"; then
     cp -a "$PREFIX/$f" "$PREFIX/$f.bak"
     echo "  backed up existing $PREFIX/$f -> $PREFIX/$f.bak"
@@ -46,13 +50,13 @@ install_desktop() {
 [Desktop Entry]
 Type=Application
 Name=GPush Auto Watcher
-Exec=/bin/bash -c "$HOME/.local/bin/gpush-watcher.sh"
+Exec=/bin/bash -c "$PREFIX/gpush-watcher.sh"
 Hidden=false
 NoDisplay=true
 X-GNOME-Autostart-enabled=true
 EOF
   echo "  installed autostart entry $DESKTOP"
-  echo "  (takes effect at next login; start now with: nohup ~/.local/bin/gpush-watcher.sh >/dev/null 2>&1 &)"
+  echo "  (takes effect at next login; start now with: nohup $PREFIX/gpush-watcher.sh >/dev/null 2>&1 &)"
 }
 
 if [ "$UNINSTALL" -eq 1 ]; then
@@ -62,6 +66,12 @@ if [ "$UNINSTALL" -eq 1 ]; then
   if [ -e "$DESKTOP" ]; then rm -f "$DESKTOP"; echo "  removed $DESKTOP"; fi
   echo "Uninstalled. Your repos file was kept: $REPOS_FILE"
   exit 0
+fi
+
+if ! command -v git >/dev/null 2>&1; then
+  echo "error: gpush needs git, but it was not found in PATH" >&2
+  echo "  Install git first (e.g.: sudo apt install git, or brew install git)." >&2
+  exit 1
 fi
 
 # gpush needs bash >= 4 (mapfile). macOS ships bash 3.2 - tell the user how to fix it.

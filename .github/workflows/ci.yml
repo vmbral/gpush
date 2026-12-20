@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+
+      - name: Syntax check
+        run: |
+          for f in gpush install.sh get-gpush.sh gpush-auto.sh gpush-watcher.sh tests/run-tests.sh; do
+            bash -n "$f" || exit 1
+          done
+
+      - name: ShellCheck
+        run: shellcheck gpush install.sh get-gpush.sh gpush-auto.sh gpush-watcher.sh tests/run-tests.sh
+
+      - name: Tests
+        run: bash tests/run-tests.sh

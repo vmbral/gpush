@@ -4,6 +4,7 @@
 # (pull --rebase/merge) any branch that is behind a remote. If a push is
 # rejected because a remote moved, it asks before syncing from all remotes.
 
+VERSION="1.4.0"
 REPOS_FILE="${GPUSH_REPOS_FILE:-$HOME/.gpush_repos}"
 MODE="interactive"   # interactive | silent | ask
 EXPLICIT_MSG=""
@@ -32,6 +33,7 @@ Usage:
   gpush list                  List tracked repos
   gpush auto --silent|--ask   Watcher mode (used by gpush-watcher.sh):
                               always all tracked repos, wherever it runs
+  gpush --version             Print the version
   gpush --help
 
 An explicit [repo-path] always wins over the current directory. To push
@@ -81,19 +83,19 @@ ask_yes_no() {
   case "$ans" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
 }
 
-# Pull decision on rejected push: 0 = pull, 1 = skip.
-# silent -> always pull (rebase). interactive/ask -> ask; if asking is
-# impossible (no terminal), fall back to pulling.
+# Sync decision for a branch behind one or more remotes. 0 = sync, 1 = skip.
+# Asks once per branch (not once per remote). Silent mode never asks;
+# interactive/ask mode asks; if asking is impossible (no terminal), syncs.
 pull_decision() {
-  local remote="$1" branch="$2"
+  local branch="$1" remotes="$2"
   if [ "$MODE" = "silent" ]; then
-    echo "  $remote/$branch moved: auto-sync (pull/merge) in silent mode..."
+    echo "  $branch is behind $remotes: auto-sync in silent mode..."
     return 0
   fi
   local rc=0
-  ask_yes_no "  $remote/$branch has new commits. Sync $branch from it now?" || rc=$?
+  ask_yes_no "  $branch is behind $remotes. Sync it now?" || rc=$?
   if [ "$rc" -eq 2 ]; then
-    echo "  (no terminal to ask, auto-pull rebase...)"
+    echo "  (no terminal to ask, auto-sync...)"
     return 0
   fi
   return "$rc"
@@ -163,18 +165,26 @@ needs_work() {
 # Returns 1 on conflict/decline/dirty -- caller must not push the branch.
 sync_branch() {
   local branch="$1" prompt="$2"; shift 2
-  local orig rc=0 switched=0 missing=0 remote tip local_tip entry rname mtip t allanc
-  local -a tips=()
+  local orig rc=0 switched=0 missing=0 remote tip local_tip entry rname mtip t allanc behind
+  local -a tips=() behind_list=()
   orig=$(cur_branch); [ -n "$orig" ] || return 1
   local_tip=$(git rev-parse -q --verify "$branch^{commit}" 2>/dev/null) || return 1
   for remote in "$@"; do
-    git fetch -q "$remote" >/dev/null 2>&1 || true
+    git fetch -q "$remote" "$branch" >/dev/null 2>&1 || true
     tip=$(git rev-parse -q --verify "$remote/$branch^{commit}" 2>/dev/null) || continue
     tips+=("$remote:$tip")
-    git merge-base --is-ancestor "$tip" "$local_tip" || missing=1
+    if ! git merge-base --is-ancestor "$tip" "$local_tip"; then
+      missing=1
+      behind_list+=("$remote")
+    fi
   done
   [ "$missing" -eq 0 ] && return 0
   if is_dirty; then echo "  cannot sync $branch: uncommitted changes" >&2; return 1; fi
+  if [ "$prompt" = "1" ]; then
+    behind=$(IFS=,; printf '%s' "${behind_list[*]}")
+    behind="${behind//,/ and }"
+    pull_decision "$branch" "$behind" || return 1
+  fi
   if [ "$branch" != "$orig" ]; then
     git checkout -q "$branch" || return 1
     switched=1
@@ -182,7 +192,6 @@ sync_branch() {
   for entry in "${tips[@]}"; do
     rname="${entry%%:*}"; mtip="${entry#*:}"
     git merge-base --is-ancestor "$mtip" HEAD && continue
-    if [ "$prompt" = "1" ] && ! pull_decision "$rname" "$branch"; then rc=1; break; fi
     if git merge-base --is-ancestor HEAD "$mtip"; then
       git merge -q --ff-only "$mtip" || rc=1
     else
@@ -205,24 +214,38 @@ sync_branch() {
   return "$rc"
 }
 
-# Push one branch; on rejection sync from ALL remotes (not just the pushed
-# one -- merging only from GitHub is what left Intra commits unseen), retry once.
-# Usage: push_branch <remote-to-push> <branch> <all-remotes...>
+# Push one branch to every remote. On a rejection, sync from ALL remotes
+# (not just the rejected one -- merging only from GitHub is what left Intra
+# commits unseen), then retry every remote: the resync can move the branch,
+# so remotes pushed successfully before the rejection need the new tip too.
+# Usage: push_branch <branch> <remote>...
 push_branch() {
-  local remote="$1" branch="$2"; shift 2
-  local out rc=0
-  out=$(git push "$remote" "$branch" 2>&1) || rc=$?
-  if [ "$rc" -eq 0 ]; then
-    printf '%s\n' "$out" | tail -1
-    return 0
-  fi
-  git fetch -q "$remote" >/dev/null 2>&1 || true
-  if git rev-parse --verify -q "$remote/$branch" >/dev/null 2>&1 \
-     && [ -n "$(git log "$branch..$remote/$branch" --oneline 2>/dev/null)" ]; then
-    if sync_branch "$branch" 1 "$@"; then
-      out=$(git push "$remote" "$branch" 2>&1) && { printf '%s\n' "$out" | tail -1; return 0; } || rc=$?
+  local branch="$1"; shift
+  local remotes=("$@") remote out before after attempt
+  for attempt in 1 2 3; do
+    local rejected=""
+    for remote in "${remotes[@]}"; do
+      if out=$(git push "$remote" "$branch" 2>&1); then
+        printf '  %s/%s: %s\n' "$remote" "$branch" "$(printf '%s\n' "$out" | tail -1)"
+      else
+        rejected="$remote"
+        break
+      fi
+    done
+    [ -z "$rejected" ] && return 0
+    if [ "$attempt" -lt 3 ]; then
+      git fetch -q "$rejected" >/dev/null 2>&1 || true
+      before=$(git rev-parse -q --verify "refs/heads/$branch" 2>/dev/null)
+      if sync_branch "$branch" 1 "${remotes[@]}"; then
+        after=$(git rev-parse -q --verify "refs/heads/$branch" 2>/dev/null)
+        # Nothing was incorporated: not a "remote moved" rejection (e.g.
+        # auth or a protected branch) -- retrying would fail the same way.
+        [ "$before" = "$after" ] && break
+        continue
+      fi
     fi
-  fi
+    break
+  done
   printf '%s\n' "$out"
   return 1
 }
@@ -267,10 +290,7 @@ process_repo() {
       failures=$((failures+1))
       continue
     fi
-    for remote in "${remotes[@]}"; do
-      echo "  push $remote/$lb ..."
-      push_branch "$remote" "$lb" "${remotes[@]}" || failures=$((failures+1))
-    done
+    push_branch "$lb" "${remotes[@]}" || failures=$((failures+1))
   done
   return $(( failures > 0 ))
 }
@@ -298,8 +318,14 @@ cmd_auto() {
   if [ "$MODE" = "ask" ]; then
     command -v zenity >/dev/null 2>&1 || return 0
     for r in "${repos[@]}"; do names="$names $(basename "$r")"; done
-    export DISPLAY="${DISPLAY:-:0}"
-    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+    [ -z "${DISPLAY:-}" ] && export DISPLAY=":0"
+    # Only guess the session bus when the environment has none -- overwriting
+    # a real value breaks zenity on systems with a non-standard bus path.
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+      local bus
+      bus="/run/user/$(id -u)/bus"
+      [ -S "$bus" ] && export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"
+    fi
     zenity --question --title="9:00 PM Git Push" \
       --text="Commit and push changes in:$names\nto school repo and all branches to GitHub?" \
       --width=360 >/dev/null 2>&1 || return 0
@@ -326,7 +352,7 @@ cwd_repo() {
 parse_target() {
   TARGET_REPO=""; MSG_STRING=""
   if [ "$#" -gt 0 ]; then
-    local last="${@: -1}"
+    local last="${!#}"
     if is_repo_path "$last"; then
       TARGET_REPO=$(cd "$last" && pwd)
       if [ "$#" -gt 1 ]; then set -- "${@:1:$#-1}"; else set --; fi
@@ -365,7 +391,14 @@ cmd_push() {
 # (origin|github|both|<remote name>) skips the prompt entirely.
 ask_pull_source() {
   [ -n "$PULL_SPEC" ] && return 0
-  local ans=""
+  # Nothing to choose between unless some target repo has a second remote
+  # (checked in the targets, not cwd -- cwd may not be a repo at all).
+  local ans="" r n=0
+  for r in "$@"; do
+    n=$(cd "$r" 2>/dev/null && all_remotes | wc -l)
+    [ "${n:-0}" -gt 1 ] && break
+  done
+  if [ "${n:-0}" -le 1 ]; then PULL_SPEC="both"; return 0; fi
   local prompt='Pull from: [b]oth origin(Intra)+GitHub (default), [o]rigin only, [g]itHub only? [b/o/g] '
   if [ -t 0 ]; then
     printf '%s' "$prompt" >&2
@@ -394,7 +427,7 @@ cmd_pull() {
   PULL_SPEC="${PULL_SPEC//[[:space:]]/}"
   local rc=0 r b remote targets=() remotes=()
   mapfile -t targets < <(target_or_all)
-  ask_pull_source
+  ask_pull_source "${targets[@]}"
   for r in "${targets[@]}"; do
     cd "$r" || { rc=1; continue; }
     b=$(cur_branch)
@@ -446,9 +479,16 @@ cmd_status() {
   done
 }
 
+ensure_repos_file() {
+  [ -f "$REPOS_FILE" ] && return 0
+  mkdir -p "$(dirname "$REPOS_FILE")" 2>/dev/null || true
+  : > "$REPOS_FILE"
+}
+
 cmd_track() {
-  die_repos
   local rc=0 p abs
+  if [ "$#" -eq 0 ]; then echo "usage: gpush track <path>..." >&2; return 2; fi
+  ensure_repos_file || { echo "gpush: cannot create $REPOS_FILE" >&2; return 1; }
   for p in "$@"; do
     if is_repo_path "$p"; then
       abs=$(cd "$p" && pwd)
@@ -466,24 +506,41 @@ cmd_track() {
 }
 
 cmd_untrack() {
-  die_repos
-  local p abs tmp
+  local rc=0 p abs tmp
+  if [ "$#" -eq 0 ]; then echo "usage: gpush untrack <path>..." >&2; return 2; fi
+  if [ ! -f "$REPOS_FILE" ]; then
+    echo "nothing tracked (no $REPOS_FILE)"; return 0
+  fi
   for p in "$@"; do
     if is_repo_path "$p"; then abs=$(cd "$p" && pwd); else abs="$p"; fi
-    tmp=$(mktemp)
+    if ! grep -qxF "$abs" "$REPOS_FILE"; then
+      echo "not tracked: $abs"; rc=1; continue
+    fi
+    tmp=$(mktemp) || return 1
     grep -vxF "$abs" "$REPOS_FILE" > "$tmp" || true
     mv "$tmp" "$REPOS_FILE"
     echo "untracked: $abs"
   done
+  return "$rc"
 }
 
-cmd_list() { tracked_repos; }
+cmd_list() {
+  [ -f "$REPOS_FILE" ] || return 0
+  tracked_repos
+}
 
 # --- main ------------------------------------------------------------------------
 # Plain `gpush` = auto-commit + push. `gpush "message"` = same with that message.
 # Subcommands below are extras; `commit` keyword is optional.
 case "${1:-}" in
-  --help|-h|help) usage ;;
+  --help|-h|help) usage; exit 0 ;;
+  --version|-V|version) printf 'gpush %s\n' "$VERSION"; exit 0 ;;
+esac
+
+command -v git >/dev/null 2>&1 || {
+  echo "gpush: git is required but was not found in PATH" >&2; exit 1; }
+
+case "${1:-}" in
   push)           shift; cmd_push "$@" ;;
   pull)           shift; cmd_pull "$@" ;;
   status)         shift; cmd_status "$@" ;;

@@ -31,6 +31,12 @@ if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
   exit 1
 fi
 
+if ! command -v git >/dev/null 2>&1; then
+  echo "error: gpush needs git, but it was not found in PATH." >&2
+  echo "  Install git first (e.g.: sudo apt install git, or pkg install git on Termux)." >&2
+  exit 1
+fi
+
 # Termux: default install prefix is $PREFIX/bin unless --prefix= was given.
 maybe_add_termux_prefix() {
   if [ -n "${TERMUX_VERSION:-}" ]; then
@@ -49,7 +55,12 @@ run_installer() {
 }
 
 # Local mode: running inside a clone that has the files.
-SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)"
+SCRIPT_DIR=""
+if SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"; then
+  :
+else
+  SCRIPT_DIR=""
+fi
 if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/install.sh" ] && [ -f "$SCRIPT_DIR/gpush" ]; then
   run_installer "$SCRIPT_DIR" "$@"
 fi
