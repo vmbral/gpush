@@ -5,7 +5,7 @@
 # remote (origin): current + default branch by default (GPUSH_ORIGIN_BRANCHES).
 # If a push is rejected because a remote moved, it asks before syncing.
 
-VERSION="1.5.0"
+VERSION="1.6.0"
 REPOS_FILE="${GPUSH_REPOS_FILE:-$HOME/.gpush_repos}"
 MODE="interactive"   # interactive | silent | ask
 EXPLICIT_MSG=""
@@ -34,6 +34,9 @@ Usage:
   gpush track <path>...       Add repo(s) to ~/.gpush_repos
   gpush untrack <path>        Remove repo from ~/.gpush_repos
   gpush list                  List tracked repos
+  gpush telegram              Guided Telegram notification setup (bot token,
+                              chat id detection, test message). Options:
+                              --token T --chat ID --no-test --show
   gpush auto --silent|--ask   Watcher mode (used by gpush-watcher.sh):
                               always all tracked repos, wherever it runs
   gpush --version             Print the version
@@ -52,9 +55,11 @@ repos with a differently-named GitHub remote
 (e.g. "pro-1") also work. Repos without an "origin" remote skip that step.
 
 Auto-push failures leave ~/.gpush_failed (shown by the next gpush), pop a
-desktop notification if a display is available, and/or send a Telegram
-message when GPUSH_TELEGRAM_TOKEN + GPUSH_TELEGRAM_CHAT are set (or in
-~/.config/gpush/telegram.conf: token=... / chat=...).
+desktop notification if a display is available (failure only by default;
+GPUSH_NOTIFY_DESKTOP=0|failure|all), and/or send a Telegram message when
+GPUSH_TELEGRAM_TOKEN + GPUSH_TELEGRAM_CHAT are set (or in
+~/.config/gpush/telegram.conf: token=... / chat=...). Run `gpush telegram`
+for guided setup.
 EOF
 }
 
@@ -377,13 +382,23 @@ resolve_msg() {
 # --- notifications -------------------------------------------------------------
 FAIL_MARKER="$HOME/.gpush_failed"
 
+telegram_config_path() {
+  printf '%s\n' "${GPUSH_TELEGRAM_CONFIG:-$HOME/.config/gpush/telegram.conf}"
+}
+
 # Load Telegram token/chat from a key=value file when the env vars are not
 # set. File: $GPUSH_TELEGRAM_CONFIG (default ~/.config/gpush/telegram.conf),
 # lines "token=..." and "chat=...". Keep the file chmod 600.
 load_telegram_config() {
-  local f line k v
-  f="${GPUSH_TELEGRAM_CONFIG:-$HOME/.config/gpush/telegram.conf}"
+  local f line k v m
+  f=$(telegram_config_path)
   [ -f "$f" ] || return 0
+  m=$(file_mode "$f")
+  case "$m" in
+    ""|[0-7]00) ;;
+    *) printf 'gpush: warning: %s is mode %s (readable by others); run: chmod 600 %s\n' \
+         "$f" "$m" "$f" >&2 ;;
+  esac
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
       ''|'#'*) continue ;;
@@ -405,24 +420,247 @@ load_telegram_config() {
   return 0
 }
 
+# curl for the Bot API with the URL (and therefore the token) fed through
+# stdin as a curl config, so the token never shows up in `ps`/argv.
+telegram_curl() { # <token> <method> [curl args...]
+  local token="$1" method="$2"; shift 2
+  command -v curl >/dev/null 2>&1 || return 1
+  printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$token" "$method" \
+    | curl -fsS --connect-timeout 5 --max-time 20 --config - "$@" 2>/dev/null
+}
+
 # Send one Telegram message; 0 if accepted. Silenced output so the bot token
 # never ends up in logs. Needs curl.
 send_telegram() { # <message>
   local msg="$1"
   load_telegram_config
   [ -n "${GPUSH_TELEGRAM_TOKEN:-}" ] && [ -n "${GPUSH_TELEGRAM_CHAT:-}" ] || return 1
-  command -v curl >/dev/null 2>&1 || return 1
-  curl -fsS --max-time 10 -X POST \
-    "https://api.telegram.org/bot${GPUSH_TELEGRAM_TOKEN}/sendMessage" \
+  telegram_curl "$GPUSH_TELEGRAM_TOKEN" sendMessage \
     --data-urlencode "chat_id=${GPUSH_TELEGRAM_CHAT}" \
-    --data-urlencode "text=$msg" >/dev/null 2>&1 || return 1
+    --data-urlencode "text=$msg" >/dev/null || return 1
 }
 
-# Desktop popup (libnotify), only when a display is available.
+# Prompt for a value. The prompt goes to stderr, so command substitution
+# captures only the answer (works in a terminal and with piped input).
+ask_input() { # <prompt>
+  local ans=""
+  if [ -t 0 ]; then
+    read -r -p "$1" ans || true
+  else
+    printf '%s' "$1" >&2
+    IFS= read -r ans || true
+  fi
+  printf '%s' "$ans"
+}
+
+# Same, but hides what you type (for the bot token) in a terminal.
+ask_secret() { # <prompt>
+  local ans=""
+  if [ -t 0 ]; then
+    read -r -s -p "$1" ans || true
+    printf '\n' >&2
+  else
+    printf '%s' "$1" >&2
+    IFS= read -r ans || true
+  fi
+  printf '%s' "$ans"
+}
+
+telegram_check_token() { # <token>
+  local json
+  json=$(telegram_curl "$1" getMe) || return 1
+  printf '%s' "$json" | grep -q '"ok"[[:space:]]*:[[:space:]]*true'
+}
+
+# Last chat id seen in getUpdates (the user must have messaged the bot).
+telegram_detect_chat() { # <token>
+  local json
+  json=$(telegram_curl "$1" getUpdates) || return 0
+  printf '%s' "$json" | tr -d '\n' \
+    | grep -oE '"chat"[^}]*"id"[[:space:]]*:[[:space:]]*-?[0-9]+' \
+    | tail -n 1 | grep -oE -- '-?[0-9]+$'
+}
+
+# Save token/chat atomically with mode 600 (directory 700).
+telegram_save_config() { # <token> <chat>
+  local f dir tmp
+  f=$(telegram_config_path)
+  dir=$(dirname "$f")
+  mkdir -p "$dir" || return 1
+  chmod 700 "$dir" 2>/dev/null || true
+  tmp=$(mktemp "$dir/.telegram.XXXXXX") || return 1
+  if ! printf 'token=%s\nchat=%s\n' "$1" "$2" > "$tmp"; then
+    rm -f "$tmp"; return 1
+  fi
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+  chmod 600 "$f" 2>/dev/null || true
+}
+
+file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null; }
+
+telegram_show() {
+  local f token chat
+  f=$(telegram_config_path)
+  load_telegram_config
+  token="${GPUSH_TELEGRAM_TOKEN:-}"
+  chat="${GPUSH_TELEGRAM_CHAT:-}"
+  printf 'config file: %s\n' "$f"
+  if [ -f "$f" ]; then
+    printf 'file mode:   %s\n' "$(file_mode "$f")"
+  else
+    printf 'file mode:   (file not created yet)\n'
+  fi
+  if [ -n "$token" ]; then
+    case "$token" in
+      *:*) printf 'token:       %s:***\n' "${token%%:*}" ;;
+      *)   printf 'token:       ***\n' ;;
+    esac
+  else
+    printf 'token:       (not set)\n'
+  fi
+  printf 'chat:        %s\n' "${chat:-(not set)}"
+}
+
+# Bot username from a getMe JSON response (empty if unknown).
+telegram_username_from_json() {
+  printf '%s' "$1" \
+    | grep -oE '"username"[[:space:]]*:[[:space:]]*"[^"]+"' \
+    | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/'
+}
+
+valid_chat_id() {
+  case "$1" in
+    ''|-|*[!0-9-]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# Guided setup: gpush telegram [--token T] [--chat ID] [--no-test] [--show]
+cmd_telegram() {
+  local token="" chat="" token_flag="" chat_flag="" do_test=1 show=0 ans
+  local me="" username="" tries
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --token)   token_flag="${2:-}"; shift 2 ;;
+      --token=*) token_flag="${1#*=}"; shift ;;
+      --chat)    chat_flag="${2:-}"; shift 2 ;;
+      --chat=*)  chat_flag="${1#*=}"; shift ;;
+      --no-test) do_test=0; shift ;;
+      --test)    do_test=1; shift ;;
+      --show)    show=1; shift ;;
+      -h|--help)
+        printf 'Usage: gpush telegram [--token T] [--chat ID] [--no-test] [--show]\n'
+        return 0 ;;
+      *) echo "gpush telegram: unknown option: $1" >&2; return 2 ;;
+    esac
+  done
+
+  [ "$show" = 1 ] && { telegram_show; return 0; }
+
+  load_telegram_config
+  token="${token_flag:-${GPUSH_TELEGRAM_TOKEN:-}}"
+  chat="${chat_flag:-${GPUSH_TELEGRAM_CHAT:-}}"
+  # A new token means a new bot: don't silently reuse the old bot's chat id.
+  if [ -n "$token_flag" ] && [ "$token_flag" != "${GPUSH_TELEGRAM_TOKEN:-}" ] && [ -z "$chat_flag" ]; then
+    chat=""
+  fi
+  token="${token//[[:space:]]/}"
+  chat="${chat//[[:space:]]/}"
+
+  if [ -z "$token" ]; then
+    cat <<'MSG' >&2
+Set up Telegram notifications for gpush
+
+1. In Telegram, open @BotFather and send /newbot (pick any name).
+2. Copy the token it gives you (looks like 123456789:AAH...).
+
+MSG
+    token=$(ask_secret "Paste the bot token: ")
+    token="${token//[[:space:]]/}"
+  fi
+  [ -n "$token" ] || {
+    echo "gpush telegram: no token given. Pass --token <token> for non-interactive use." >&2
+    return 1; }
+
+  me=$(telegram_curl "$token" getMe) || me=""
+  if printf '%s' "$me" | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+    username=$(telegram_username_from_json "$me")
+    if [ -n "$username" ]; then
+      echo "Token OK - bot: @$username"
+    else
+      echo "Token OK."
+    fi
+  else
+    echo "warning: could not verify the token (offline or invalid) - saving anyway" >&2
+  fi
+
+  if [ -z "$chat" ]; then
+    if [ -n "$username" ]; then
+      printf '\n3. Open https://t.me/%s in Telegram and send it any message (e.g. "hi").\n' "$username"
+    else
+      printf '\n3. Open your new bot in Telegram and send it any message (e.g. "hi").\n'
+    fi
+    printf '   gpush will try to detect your chat id from that message.\n\n'
+
+    tries=0
+    while [ -z "$chat" ] && [ "$tries" -lt 3 ]; do
+      tries=$((tries + 1))
+      ans=$(ask_input "Press Enter when you sent it, or paste your chat id: ")
+      ans="${ans//[[:space:]]/}"
+      if [ -n "$ans" ]; then chat="$ans"; break; fi
+      echo "Looking for your chat id (try $tries/3)..." >&2
+      chat=$(telegram_detect_chat "$token")
+      if [ -z "$chat" ] && [ "$tries" -lt 3 ]; then
+        echo "No message found yet - make sure you messaged the bot, then press Enter." >&2
+      fi
+    done
+    if [ -z "$chat" ]; then
+      ans=$(ask_input "Paste your chat id (get it from @userinfobot): ")
+      chat="${ans//[[:space:]]/}"
+    fi
+  fi
+  if ! valid_chat_id "$chat"; then
+    ans=$(ask_input "Chat id '$chat' is not numeric. Paste it again (see @userinfobot): ")
+    chat="${ans//[[:space:]]/}"
+  fi
+  valid_chat_id "$chat" || {
+    echo "gpush telegram: no valid chat id. Open https://t.me/${username:-your_bot}, send /start to the bot, then run: gpush telegram" >&2
+    return 1; }
+
+  telegram_save_config "$token" "$chat" || {
+    echo "gpush telegram: could not write $(telegram_config_path)" >&2; return 1; }
+  echo "Saved to $(telegram_config_path) (mode 600)."
+
+  if [ "$do_test" = 1 ]; then
+    echo "Sending a test message..."
+    GPUSH_TELEGRAM_TOKEN="$token" GPUSH_TELEGRAM_CHAT="$chat"
+    if send_telegram "gpush: Telegram notifications are working."; then
+      echo "Test message sent - check Telegram."
+    else
+      echo "Could not send the test message. Check the token, that you messaged the bot, and your internet." >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# Desktop popup (libnotify), only when a display is available. Reuses one
+# notification id and expires, so repeated pushes don't pile up forever.
 send_desktop() { # <title> <message> [urgency]
   [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 1
   command -v notify-send >/dev/null 2>&1 || return 1
-  notify-send -u "${3:-critical}" "$1" "$2" >/dev/null 2>&1
+  notify-send -u "${3:-normal}" -t 8000 -r 4242 "$1" "$2" >/dev/null 2>&1
+}
+
+# Desktop popups: failure only by default, 0 disables, all includes success.
+desktop_enabled() { # <success|failure>
+  case "${GPUSH_NOTIFY_DESKTOP:-failure}" in
+    0|none|no|off) return 1 ;;
+    all) return 0 ;;
+    success) [ "$1" = "success" ] ;;
+    failure|*) [ "$1" = "failure" ] ;;
+  esac
 }
 
 # Report an automatic push failure: always writes $FAIL_MARKER (shown by the
@@ -433,20 +671,20 @@ notify_failure() { # <summary>
   now=$(date '+%Y-%m-%d %H:%M')
   host=$(uname -n 2>/dev/null || echo host)
   printf '%s\n%s\n' "$now" "$msg" > "$FAIL_MARKER" 2>/dev/null || true
-  send_desktop "gpush: auto-push failed" "$msg" || true
+  desktop_enabled failure && { send_desktop "gpush: auto-push failed" "$msg" normal || true; }
   send_telegram "gpush auto-push FAILED on $host ($now)"$'\n'"$msg" || true
   return 0
 }
 
 # Report a successful silent auto-push (logout/watcher): Telegram when
-# configured, plus a desktop popup if a display still exists. Set
-# GPUSH_NOTIFY_SUCCESS=0 to disable. Never fails.
+# configured, plus a desktop popup only if GPUSH_NOTIFY_DESKTOP=all. Set
+# GPUSH_NOTIFY_SUCCESS=0 to disable the whole message. Never fails.
 notify_success() { # <summary>
   local msg="$1" now host
   [ "${GPUSH_NOTIFY_SUCCESS:-1}" = "0" ] && return 0
   now=$(date '+%Y-%m-%d %H:%M')
   host=$(uname -n 2>/dev/null || echo host)
-  send_desktop "gpush: auto-push done" "$msg" normal || true
+  desktop_enabled success && { send_desktop "gpush: auto-push done" "$msg" low || true; }
   send_telegram "gpush auto-push OK on $host ($now)"$'\n'"$msg" || true
   return 0
 }
@@ -722,6 +960,7 @@ case "${1:-}" in
   track|add)      shift; cmd_track "$@" ;;
   untrack|remove) shift; cmd_untrack "$@" ;;
   list)           cmd_list ;;
+  telegram)       shift; cmd_telegram "$@" ;;
   auto)           shift; cmd_auto "$@" ;;
   commit)         shift; cmd_commit "$@" ;;
   "")             cmd_commit ;;

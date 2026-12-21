@@ -3,6 +3,40 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.6.0] - 2026-12-21
+
+### Added
+
+- **`gpush telegram`: friendly Telegram setup.** Walks through @BotFather,
+  prompts for the bot token, auto-detects the chat id from `getUpdates`
+  after you message the bot, saves the config atomically with mode `600`,
+  and sends a test message. It shows the bot's `@username` and a `t.me`
+  link, retries detection, and re-prompts on a bad chat id instead of
+  failing. Scriptable with `--token`, `--chat`, `--no-test`; `--show`
+  prints the current config with the token masked.
+- **Token handling hardened:** typed hidden, stored `600`, and passed to
+  curl through stdin (`--config -`) so it never appears in `argv`/`ps`.
+  A config readable by others triggers a `chmod 600` warning.
+
+### Changed
+
+- **Desktop notifications no longer pile up.** Success popups are off by
+  default (Telegram still reports them), and failure popups reuse one
+  notification id with an 8-second timeout instead of stacking critical
+  alerts forever. `GPUSH_NOTIFY_DESKTOP=0|failure|all` controls them.
+
+### Tests
+
+- Test suite now at 167 checks (guided setup, chat detection and retry,
+  `--show` masking, `--no-test`, piped token, invalid chat, permission
+  warning, token-never-in-argv, desktop-popup policy).
+
+### Docs
+
+- README rebuilt: terminal demo (`docs/demo.svg`), badges, quick
+  navigation, comparison/command/config tables, a Mermaid push-flow
+  diagram, Telegram setup details, and a troubleshooting table.
+
 ## [1.5.0] - 2026-12-21
 
 ### Added
@@ -106,7 +140,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - Push/pull only synced the current branch with `origin` (Intra) and the
   other branches only with GitHub, so commits a teammate pushed only to
-  Intra on a non-current branch (e.g. `naruto`) were never pulled, and
+  Intra on a non-current branch (e.g. `feature`) were never pulled, and
   local commits on such branches never reached Intra. Now every local
   branch is synced with every remote (`origin` + GitHub): before pushing,
   a branch that is behind a remote is pulled (`--rebase`, after asking in
