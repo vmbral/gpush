@@ -18,8 +18,13 @@ gpush "fix push_swap segfault"   # same, with your commit message
 ## Features
 
 - **One command does add + commit + push** for every tracked repo.
-- **Pushes all branches to every remote** — `origin` (e.g. your school
-  repo) *and* GitHub (not just the current branch to `origin`).
+- **Every branch goes to GitHub, only what matters goes to the school
+  remote** — by default `origin` (e.g. Intra) gets the current branch plus
+  the default branch (`master`/`main`), so WIP branches don't clutter it.
+  Change it with `GPUSH_ORIGIN_BRANCHES=both|current|default|all`.
+- **Notifies you after an automatic push** (watcher/logout): Telegram on
+  success or failure, plus a desktop popup when a display is available.
+  Failures also leave a marker that the next `gpush` shows.
 - **Asks before syncing:** before pushing a branch, gpush fetches both
   remotes; if the branch is behind either one (e.g. a teammate pushed only
   to Intra, or only to GitHub), it asks per branch and syncs from **both**
@@ -41,7 +46,7 @@ gpush "fix push_swap segfault"   # same, with your commit message
   dialog (`GPUSH_ASK_TIME` overrides the time), and auto-pushes on logout —
   so you never lose work by forgetting to push.
 - Only bash ≥ 4 + git required (`zenity` is optional, only for the daily
-  dialog; `flock` is only needed for the watcher).
+  dialog; `flock` is only needed for the watcher; `curl` only for Telegram).
 
 ## Install
 
@@ -153,7 +158,8 @@ gpush                        # auto-commit + push. Inside a repo: just that
                              # Watcher auto mode always does all tracked.
 gpush "commit message"       # same, with your message
 gpush commit "msg" ~/path    # one specific repo ("commit" keyword optional)
-gpush push                   # push only, no commit
+gpush push                   # push only, no commit (GitHub: all branches;
+                             # school: current + default, see policy below)
 gpush pull                   # fetch + pull --rebase all branches from both
                              # remotes (asks both/origin/GitHub in a terminal)
 gpush pull origin            # pull from origin (e.g. Intra) only
@@ -179,6 +185,35 @@ Add or remove them with `gpush track` / `gpush untrack` (or edit the file
 directly). Set the `GPUSH_REPOS_FILE` environment variable to use a
 different file.
 
+### Push policy (school/Intra remote)
+
+GitHub always gets every branch; the non-GitHub remote (`origin`, e.g.
+Intra) only gets the branches you choose:
+
+| `GPUSH_ORIGIN_BRANCHES` | Branches pushed to `origin` |
+| --- | --- |
+| `both` (default) | current branch + default branch (`master`/`main`) |
+| `current` | current branch only |
+| `default` | default branch only |
+| `all` | every branch (old v1.4 behavior) |
+
+Pulling/syncing still uses every branch from every remote regardless of
+this setting, so you never miss a teammate's branch.
+
+### Notifications
+
+Automatic pushes (watcher/logout, and the silent mode) notify you:
+
+- **Telegram** — set `GPUSH_TELEGRAM_TOKEN` and `GPUSH_TELEGRAM_CHAT`, or put
+  `token=...` and `chat=...` in `~/.config/gpush/telegram.conf`
+  (`chmod 600` it). Create a bot with @BotFather and get your chat id from
+  e.g. @userinfobot. Needs `curl`.
+- **Desktop popup** — `notify-send`, only when `DISPLAY`/`WAYLAND_DISPLAY`
+  is set (usually gone at logout, so Telegram is the reliable one).
+- **Failure marker** — a failed automatic push writes `~/.gpush_failed`,
+  which the next `gpush` shows until a push succeeds.
+- `GPUSH_NOTIFY_SUCCESS=0` disables only the success message.
+
 ## How it works
 
 Target selection: an explicit repo path wins; otherwise, if you run `gpush`
@@ -199,18 +234,20 @@ For each target repo, `gpush` (and watcher auto-push) does:
      it first asks, syncs that branch from **all** remotes (fast-forward,
      safe rebase, or merge when the remotes diverged from each other),
      and only then pushes.
-   - Otherwise it pushes the branch to each remote. If a push is still
-     rejected (the remote moved in between), it syncs from all remotes and
-     pushes every remote again (a resync can move the tip, so remotes
-     already pushed get the new one too).
+   - Otherwise it pushes the branch to GitHub and, if the push policy
+     allows it (see above), to `origin`. If a push is still rejected (the
+     remote moved in between), it syncs from all remotes and pushes the
+     allowed remotes again (a resync can move the tip, so remotes already
+     pushed get the new one too).
    - Silent watcher mode: syncs automatically instead of asking.
    - If a sync conflict happens, it aborts (`git merge --abort` /
      `git rebase --abort`) and reports the failure — resolve it manually
      with normal git commands.
 
-Auto-push only touches repos that actually need it: dirty working tree, or
-any local branch differing from (ahead of, behind, or not yet pushed to)
-`origin` / the GitHub remote.
+Auto-push only touches repos that actually need it: dirty working tree, any
+local branch behind/diverged from a remote, or a branch that differs from a
+remote the push policy allows it to go to (a branch held back from `origin`
+alone doesn't count).
 
 ## Watcher / autostart
 
@@ -221,7 +258,8 @@ any local branch differing from (ahead of, behind, or not yet pushed to)
   pops up a zenity confirmation listing the repos that need pushing — it
   triggers any time after that if the machine was asleep at 21:00, not only
   during that exact minute;
-- on **logout**, catches the session-end signal and pushes silently.
+- on **logout**, catches the session-end signal, pushes silently, and sends
+  the result notification (Telegram/desktop) so you know it went through.
 
 It calls `gpush-auto.sh`, a thin wrapper around `gpush auto --silent|--ask`,
 which finds `gpush` next to itself (`--prefix` installs work), so the watcher

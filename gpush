@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # gpush - add/commit/push tracked repos.
-# Pushes ALL branches to ALL remotes (origin/school + GitHub), after syncing
-# (pull --rebase/merge) any branch that is behind a remote. If a push is
-# rejected because a remote moved, it asks before syncing from all remotes.
+# Syncs (pull --rebase/merge) any branch that is behind any remote, then
+# pushes all branches to GitHub and the allowed branches to the school
+# remote (origin): current + default branch by default (GPUSH_ORIGIN_BRANCHES).
+# If a push is rejected because a remote moved, it asks before syncing.
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 REPOS_FILE="${GPUSH_REPOS_FILE:-$HOME/.gpush_repos}"
 MODE="interactive"   # interactive | silent | ask
 EXPLICIT_MSG=""
@@ -19,8 +20,10 @@ Usage:
   gpush "commit message"      Same, but commit with your message
   gpush commit [message] [repo-path]
                               Same as above ("commit" keyword optional)
-  gpush push [repo-path]      Push only (no commit): all branches to origin
-                              (school) and to the GitHub remote
+  gpush push [repo-path]      Push only (no commit): all branches to GitHub;
+                              current + default (master/main) to origin
+                              (school). Policy: GPUSH_ORIGIN_BRANCHES =
+                              both (default) | current | default | all.
   gpush pull [remote] [path]  Fetch + sync (pull --rebase/merge) ALL local
                               branches from both remotes (GitHub + Intra).
                               Remote: both (default) | origin | github | a
@@ -47,6 +50,11 @@ The GitHub remote is the one named "github", else the first remote whose
 URL contains "github" (github.com or the github-personal SSH alias), so
 repos with a differently-named GitHub remote
 (e.g. "pro-1") also work. Repos without an "origin" remote skip that step.
+
+Auto-push failures leave ~/.gpush_failed (shown by the next gpush), pop a
+desktop notification if a display is available, and/or send a Telegram
+message when GPUSH_TELEGRAM_TOKEN + GPUSH_TELEGRAM_CHAT are set (or in
+~/.config/gpush/telegram.conf: token=... / chat=...).
 EOF
 }
 
@@ -126,6 +134,40 @@ all_remotes() {
   if [ -n "$gh" ] && [ "$gh" != "origin" ]; then printf '%s\n' "$gh"; fi
 }
 
+# Default branch of the repo: origin/HEAD if set, else master, else main.
+default_branch() {
+  local ref
+  ref=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)
+  if [ -n "$ref" ]; then printf '%s\n' "${ref#origin/}"; return; fi
+  if git rev-parse -q --verify refs/heads/master >/dev/null 2>&1; then
+    printf 'master\n'; return
+  fi
+  if git rev-parse -q --verify refs/heads/main >/dev/null 2>&1; then
+    printf 'main\n'; return
+  fi
+}
+
+# Which branches go to non-GitHub remotes (origin = school / Intra):
+#   both (default) : current branch + default branch (master/main)
+#   current        : current branch only
+#   default        : default branch only
+#   all            : every branch (v1.4 behavior)
+# GitHub always gets every branch, and pulls/syncs still use every branch on
+# every remote regardless of this policy. Override: GPUSH_ORIGIN_BRANCHES.
+push_to_school_branch() { # <branch> -> 0 if allowed on non-GitHub remotes
+  local branch="$1" cur def
+  case "${GPUSH_ORIGIN_BRANCHES:-both}" in
+    all) return 0 ;;
+    current)
+      cur=$(cur_branch); [ "$branch" = "$cur" ] ;;
+    default)
+      def=$(default_branch); [ -n "$def" ] && [ "$branch" = "$def" ] ;;
+    both|*)
+      cur=$(cur_branch); def=$(default_branch)
+      [ "$branch" = "$cur" ] || { [ -n "$def" ] && [ "$branch" = "$def" ]; } ;;
+  esac
+}
+
 # Remotes selected by a pull spec: ""|both|all, origin|intra, github, or an
 # explicit remote name. Printed one per line; empty if it matches nothing.
 select_remotes() {
@@ -138,15 +180,28 @@ select_remotes() {
   esac
 }
 
-# 0 if working tree dirty OR any local branch differs from any remote
-# (ahead, behind, or not yet pushed there -- all need a sync).
+# 0 if working tree dirty, any local branch is behind/diverged from any
+# remote (needs a sync), or a branch differs from a remote that push policy
+# allows it to be pushed to.
 needs_work() {
   is_dirty && return 0
-  local lb remote ref
+  local lb remote ref gh local_tip allowed
+  gh=$(github_remote)
   for lb in $(local_branches); do
     for remote in $(all_remotes); do
-      ref=$(git rev-parse -q --verify "$remote/$lb" 2>/dev/null) || return 0
-      [ "$(git rev-parse -q --verify "$lb" 2>/dev/null)" != "$ref" ] && return 0
+      if [ "$remote" = "$gh" ] || push_to_school_branch "$lb"; then allowed=1; else allowed=0; fi
+      if ! ref=$(git rev-parse -q --verify "$remote/$lb" 2>/dev/null); then
+        [ "$allowed" = 1 ] && return 0
+        continue
+      fi
+      local_tip=$(git rev-parse -q --verify "$lb^{commit}" 2>/dev/null)
+      [ "$local_tip" = "$ref" ] && continue
+      if git merge-base --is-ancestor "$ref" "$local_tip" 2>/dev/null; then
+        # local is ahead: work only if this branch may be pushed there
+        [ "$allowed" = 1 ] && return 0
+      else
+        return 0  # behind or diverged: sync needed
+      fi
     done
   done
   return 1
@@ -236,7 +291,11 @@ push_branch() {
     if [ "$attempt" -lt 3 ]; then
       git fetch -q "$rejected" >/dev/null 2>&1 || true
       before=$(git rev-parse -q --verify "refs/heads/$branch" 2>/dev/null)
-      if sync_branch "$branch" 1 "${remotes[@]}"; then
+      # Sync against ALL remotes (even ones this branch isn't pushed to),
+      # so the retried tip doesn't miss commits that only exist elsewhere.
+      local -a sync_remotes=()
+      mapfile -t sync_remotes < <(all_remotes)
+      if sync_branch "$branch" 1 "${sync_remotes[@]}"; then
         after=$(git rev-parse -q --verify "refs/heads/$branch" 2>/dev/null)
         # Nothing was incorporated: not a "remote moved" rejection (e.g.
         # auth or a protected branch) -- retrying would fail the same way.
@@ -263,10 +322,11 @@ commit_if_dirty() {
 }
 
 # Core: [commit] + sync every branch with every remote (origin + GitHub).
-# Per branch: pull --rebase from any remote it is behind, then push to all.
+# Per branch: sync from any remote it is behind, then push to GitHub always
+# and to the school remote (non-GitHub) only if the branch policy allows it.
 process_repo() {
-  local repo="$1" msg="$2" do_commit="$3" branch failures=0 lb remote
-  local remotes=()
+  local repo="$1" msg="$2" do_commit="$3" branch failures=0 lb remote gh
+  local remotes=() push_to=()
   cd "$repo" || return 1
   branch=$(cur_branch)
   if [ -z "$branch" ]; then echo "== $repo: detached HEAD, skipped"; return 1; fi
@@ -283,6 +343,7 @@ process_repo() {
     echo "  warning: no origin/GitHub remote found, nothing to push to" >&2
     return 1
   fi
+  gh=$(github_remote)
 
   for lb in $(local_branches); do
     if ! sync_branch "$lb" 1 "${remotes[@]}"; then
@@ -290,7 +351,17 @@ process_repo() {
       failures=$((failures+1))
       continue
     fi
-    push_branch "$lb" "${remotes[@]}" || failures=$((failures+1))
+    push_to=()
+    for remote in "${remotes[@]}"; do
+      if [ "$remote" = "$gh" ] || push_to_school_branch "$lb"; then
+        push_to+=("$remote")
+      fi
+    done
+    if [ "${#push_to[@]}" -eq 0 ]; then
+      echo "  $lb: not pushed to any remote by policy"
+      continue
+    fi
+    push_branch "$lb" "${push_to[@]}" || failures=$((failures+1))
   done
   return $(( failures > 0 ))
 }
@@ -301,6 +372,90 @@ resolve_msg() {
   # `gpush "message"` uses it, plain `gpush` (and watcher modes) auto-commit.
   if [ -n "$EXPLICIT_MSG" ]; then printf '%s' "$EXPLICIT_MSG"; return; fi
   auto_msg
+}
+
+# --- notifications -------------------------------------------------------------
+FAIL_MARKER="$HOME/.gpush_failed"
+
+# Load Telegram token/chat from a key=value file when the env vars are not
+# set. File: $GPUSH_TELEGRAM_CONFIG (default ~/.config/gpush/telegram.conf),
+# lines "token=..." and "chat=...". Keep the file chmod 600.
+load_telegram_config() {
+  local f line k v
+  f="${GPUSH_TELEGRAM_CONFIG:-$HOME/.config/gpush/telegram.conf}"
+  [ -f "$f" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ''|'#'*) continue ;;
+    esac
+    case "$line" in
+      *=*) ;;
+      *) continue ;;
+    esac
+    k="${line%%=*}"; v="${line#*=}"
+    k="${k//[[:space:]]/}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    v="${v%\"}"; v="${v#\"}"
+    case "$k" in
+      token) [ -z "${GPUSH_TELEGRAM_TOKEN:-}" ] && GPUSH_TELEGRAM_TOKEN="$v" ;;
+      chat)  [ -z "${GPUSH_TELEGRAM_CHAT:-}" ] && GPUSH_TELEGRAM_CHAT="$v" ;;
+    esac
+  done < "$f"
+  return 0
+}
+
+# Send one Telegram message; 0 if accepted. Silenced output so the bot token
+# never ends up in logs. Needs curl.
+send_telegram() { # <message>
+  local msg="$1"
+  load_telegram_config
+  [ -n "${GPUSH_TELEGRAM_TOKEN:-}" ] && [ -n "${GPUSH_TELEGRAM_CHAT:-}" ] || return 1
+  command -v curl >/dev/null 2>&1 || return 1
+  curl -fsS --max-time 10 -X POST \
+    "https://api.telegram.org/bot${GPUSH_TELEGRAM_TOKEN}/sendMessage" \
+    --data-urlencode "chat_id=${GPUSH_TELEGRAM_CHAT}" \
+    --data-urlencode "text=$msg" >/dev/null 2>&1 || return 1
+}
+
+# Desktop popup (libnotify), only when a display is available.
+send_desktop() { # <title> <message> [urgency]
+  [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 1
+  command -v notify-send >/dev/null 2>&1 || return 1
+  notify-send -u "${3:-critical}" "$1" "$2" >/dev/null 2>&1
+}
+
+# Report an automatic push failure: always writes $FAIL_MARKER (shown by the
+# next interactive gpush), pops a desktop notification when a display is
+# available, and sends Telegram when token+chat are configured. Never fails.
+notify_failure() { # <summary>
+  local msg="$1" now host
+  now=$(date '+%Y-%m-%d %H:%M')
+  host=$(uname -n 2>/dev/null || echo host)
+  printf '%s\n%s\n' "$now" "$msg" > "$FAIL_MARKER" 2>/dev/null || true
+  send_desktop "gpush: auto-push failed" "$msg" || true
+  send_telegram "gpush auto-push FAILED on $host ($now)"$'\n'"$msg" || true
+  return 0
+}
+
+# Report a successful silent auto-push (logout/watcher): Telegram when
+# configured, plus a desktop popup if a display still exists. Set
+# GPUSH_NOTIFY_SUCCESS=0 to disable. Never fails.
+notify_success() { # <summary>
+  local msg="$1" now host
+  [ "${GPUSH_NOTIFY_SUCCESS:-1}" = "0" ] && return 0
+  now=$(date '+%Y-%m-%d %H:%M')
+  host=$(uname -n 2>/dev/null || echo host)
+  send_desktop "gpush: auto-push done" "$msg" normal || true
+  send_telegram "gpush auto-push OK on $host ($now)"$'\n'"$msg" || true
+  return 0
+}
+
+warn_previous_failure() {
+  [ -f "$FAIL_MARKER" ] || return 0
+  echo "gpush: warning: the last automatic push FAILED:" >&2
+  sed 's/^/  /' "$FAIL_MARKER" >&2 || true
+  echo "  (details: ~/.gpush.log; cleared after the next successful push)" >&2
 }
 
 # --- commands ------------------------------------------------------------------
@@ -330,9 +485,23 @@ cmd_auto() {
       --text="Commit and push changes in:$names\nto school repo and all branches to GitHub?" \
       --width=360 >/dev/null 2>&1 || return 0
   fi
-  local msg rc=0
+  local msg rc=0 failed=() pushed=()
   msg=$(resolve_msg)
-  for r in "${repos[@]}"; do process_repo "$r" "$msg" 1 || rc=1; done
+  for r in "${repos[@]}"; do
+    if process_repo "$r" "$msg" 1; then
+      pushed+=("$(basename "$r")")
+    else
+      rc=1; failed+=("$(basename "$r")")
+    fi
+  done
+  if [ "$rc" -ne 0 ]; then
+    notify_failure "Auto-push failed for: ${failed[*]}. See ~/.gpush.log"
+  else
+    rm -f "$FAIL_MARKER"
+    # Silent mode = logout/watcher: tell the user it went through, since
+    # there is no window left to show it. Ask mode already showed a dialog.
+    [ "$MODE" = "silent" ] && notify_success "Pushed: ${pushed[*]}"
+  fi
   return "$rc"
 }
 
@@ -368,21 +537,25 @@ target_or_all() {
 
 cmd_commit() {
   MODE="interactive"
+  warn_previous_failure
   parse_target "$@"
   EXPLICIT_MSG="$MSG_STRING"
   local msg rc=0 r targets=()
   msg=$(resolve_msg)
   mapfile -t targets < <(target_or_all)
   for r in "${targets[@]}"; do process_repo "$r" "$msg" 1 || rc=1; done
+  [ "$rc" -eq 0 ] && rm -f "$FAIL_MARKER"
   return "$rc"
 }
 
 cmd_push() {
   MODE="interactive"
+  warn_previous_failure
   parse_target "$@"
   local rc=0 r targets=()
   mapfile -t targets < <(target_or_all)
   for r in "${targets[@]}"; do process_repo "$r" "" 0 || rc=1; done
+  [ "$rc" -eq 0 ] && rm -f "$FAIL_MARKER"
   return "$rc"
 }
 
@@ -421,6 +594,7 @@ ask_pull_source() {
 
 cmd_pull() {
   MODE="interactive"
+  warn_previous_failure
   parse_target "$@"
   # First remaining word (if any) is the remote spec; rest is ignored.
   PULL_SPEC="${MSG_STRING%%[[:space:]]*}"
@@ -450,6 +624,7 @@ cmd_pull() {
 
 cmd_status() {
   MODE="interactive"
+  warn_previous_failure
   parse_target "$@"
   local r b lb remote dirty_n targets=() remotes=()
   mapfile -t targets < <(target_or_all)

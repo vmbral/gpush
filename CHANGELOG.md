@@ -3,6 +3,32 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.5.0] - 2026-12-21
+
+### Added
+
+- **Telegram + desktop notifications for automatic pushes.** The silent
+  auto-push used at logout now reports its result: a Telegram message on
+  success (`Pushed: repo ...`) or failure, and a desktop popup when a display
+  is still available. Configure with `GPUSH_TELEGRAM_TOKEN` +
+  `GPUSH_TELEGRAM_CHAT`, or `token=` / `chat=` in
+  `~/.config/gpush/telegram.conf`. `GPUSH_NOTIFY_SUCCESS=0` disables only the
+  success message.
+- **Per-remote push policy.** GitHub keeps getting every branch, while the
+  school/Intra remote (`origin`) gets only the current + default branch by
+  default. `GPUSH_ORIGIN_BRANCHES=both|current|default|all` overrides it
+  (`all` restores the old behavior). Pulling and syncing still use every
+  branch from every remote.
+- Auto mode only considers a branch "needs work" for a remote it is allowed
+  to push to, so held-back branches don't cause useless push attempts.
+
+### Docs / tests
+
+- README documents the push policy and notification setup.
+- Test suite extended to 126 checks: push-policy matrix (`both`, `current`,
+  `default`, `all`, no-op detection), Telegram/desktop success and failure
+  notifications, config-file credentials, and `GPUSH_NOTIFY_SUCCESS=0`.
+
 ## [1.4.0] - 2026-12-20
 
 ### Fixed

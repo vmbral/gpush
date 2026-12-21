@@ -119,11 +119,11 @@ assert_eq "B3 pull origin rc" 0 "$RC"
 assert_eq "B3 naruto pulled from intra" "$INTRA_NARUTO" "$(sha "$WORK" naruto)"
 assert_ne "B3 master NOT pulled from github" "$GH_MASTER" "$(sha "$WORK" master)"
 
-# B4: push sends a NON-current branch to BOTH remotes
+# B4: with the all-branches policy, push sends a NON-current branch to BOTH remotes
 make_world b4
 git -C "$WORK" checkout -q naruto; commit_file "$WORK" local.txt "l" "local naruto"; git -C "$WORK" checkout -q awdi
 LP=$(sha "$WORK" naruto)
-"$GPUSH" push "$WORK" >"$OUTFILE" 2>&1 </dev/null; RC=$?
+GPUSH_ORIGIN_BRANCHES=all "$GPUSH" push "$WORK" >"$OUTFILE" 2>&1 </dev/null; RC=$?
 assert_eq "B4 push rc" 0 "$RC"
 assert_eq "B4 naruto on intra" "$LP" "$(sha "$INTRA" refs/heads/naruto)"
 assert_eq "B4 naruto on github" "$LP" "$(sha "$GH" refs/heads/naruto)"
@@ -132,7 +132,7 @@ assert_eq "B4 naruto on github" "$LP" "$(sha "$GH" refs/heads/naruto)"
 make_world b5
 teammate_commit github naruto g.txt g "mate github only"
 GH_TIP=$(sha "$GH" refs/heads/naruto)
-printf 'y\n' | "$GPUSH" push "$WORK" >"$OUTFILE" 2>&1; RC=$?
+printf 'y\n' | GPUSH_ORIGIN_BRANCHES=all "$GPUSH" push "$WORK" >"$OUTFILE" 2>&1; RC=$?
 assert_eq "B5 push rc" 0 "$RC"
 assert_eq "B5 intra synced to github tip" "$GH_TIP" "$(sha "$INTRA" refs/heads/naruto)"
 assert_eq "B5 github unchanged" "$GH_TIP" "$(sha "$GH" refs/heads/naruto)"
@@ -143,7 +143,7 @@ make_world b6
 teammate_commit intra  naruto i.txt i "mate intra side"
 teammate_commit github naruto g.txt g "mate github side"
 git -C "$WORK" checkout -q naruto; commit_file "$WORK" local.txt "l" "my local side"; git -C "$WORK" checkout -q awdi
-printf 'y\n' | "$GPUSH" push "$WORK" >"$OUTFILE" 2>&1; RC=$?
+printf 'y\n' | GPUSH_ORIGIN_BRANCHES=all "$GPUSH" push "$WORK" >"$OUTFILE" 2>&1; RC=$?
 assert_eq "B6 push rc" 0 "$RC"
 assert_eq "B6 intra==github naruto" "$(sha "$INTRA" refs/heads/naruto)" "$(sha "$GH" refs/heads/naruto)"
 assert_eq "B6 local==intra naruto" "$(sha "$WORK" naruto)" "$(sha "$INTRA" refs/heads/naruto)"
@@ -158,7 +158,7 @@ make_world b7
 teammate_commit intra naruto m.txt m "mate naruto"
 INTRA_NARUTO=$(sha "$INTRA" refs/heads/naruto)
 git -C "$WORK" checkout -q naruto; commit_file "$WORK" local.txt "l" "local naruto"; git -C "$WORK" checkout -q awdi
-printf 'n\n' | "$GPUSH" push "$WORK" >"$OUTFILE" 2>&1; RC=$?
+printf 'n\n' | GPUSH_ORIGIN_BRANCHES=all "$GPUSH" push "$WORK" >"$OUTFILE" 2>&1; RC=$?
 assert_ne "B7 push rc nonzero" "0" "$RC"
 assert_eq "B7 github naruto unchanged" "$BASE_NARUTO" "$(sha "$GH" refs/heads/naruto)"
 assert_eq "B7 intra naruto unchanged" "$INTRA_NARUTO" "$(sha "$INTRA" refs/heads/naruto)"
@@ -168,7 +168,7 @@ make_world b8
 teammate_commit intra naruto m.txt m "mate naruto"
 git -C "$WORK" checkout -q naruto; commit_file "$WORK" local.txt "l" "local naruto work"; git -C "$WORK" checkout -q awdi
 printf '%s\n' "$WORK" > "$W/repos"
-GPUSH_REPOS_FILE="$W/repos" "$GPUSH" auto --silent >"$OUTFILE" 2>&1 </dev/null; RC=$?
+GPUSH_REPOS_FILE="$W/repos" GPUSH_ORIGIN_BRANCHES=all "$GPUSH" auto --silent >"$OUTFILE" 2>&1 </dev/null; RC=$?
 assert_eq "B8 auto rc" 0 "$RC"
 assert_eq "B8 intra==github naruto" "$(sha "$INTRA" refs/heads/naruto)" "$(sha "$GH" refs/heads/naruto)"
 LOG=$(git -C "$WORK" log --format=%s naruto 2>/dev/null)
@@ -300,6 +300,163 @@ DESK="$HOME/.config/autostart/gpush-watcher.desktop"
 assert_contains "D1 desktop entry uses custom prefix" "$(cat "$DESK" 2>/dev/null)" "Exec=/bin/bash -c \"$PFX/gpush-watcher.sh\""
 "$PFX/gpush-auto.sh" --silent >"$OUTFILE" 2>&1 </dev/null; RC=$?
 assert_eq "D1 gpush-auto resolves gpush next to itself" 0 "$RC"
+
+echo "== push policy (school/Intra vs GitHub)"
+# Local commits on master, awdi (current) and other (new branch, not on any remote).
+make_policy_world() {
+  make_world "$1"
+  OLD_MASTER=$(sha "$INTRA" refs/heads/master)
+  OLD_AWDI=$(sha "$INTRA" refs/heads/awdi)
+  git -C "$WORK" checkout -q master; commit_file "$WORK" m.txt m "master work"
+  git -C "$WORK" checkout -q awdi;   commit_file "$WORK" a.txt a "awdi work"
+  git -C "$WORK" checkout -q -b other; commit_file "$WORK" o.txt o "other work"
+  git -C "$WORK" checkout -q awdi
+  NEW_MASTER=$(sha "$WORK" master); NEW_AWDI=$(sha "$WORK" awdi); NEW_OTHER=$(sha "$WORK" other)
+}
+
+# E1: default (both) -> Intra gets current + default; GitHub gets everything
+make_policy_world e1
+"$GPUSH" push "$WORK" >"$OUTFILE" 2>&1 </dev/null; RC=$?
+assert_eq "E1 default push rc" 0 "$RC"
+assert_eq "E1 intra got master (default)" "$NEW_MASTER" "$(sha "$INTRA" refs/heads/master)"
+assert_eq "E1 intra got awdi (current)" "$NEW_AWDI" "$(sha "$INTRA" refs/heads/awdi)"
+assert_eq "E1 intra did NOT get other" "" "$(sha "$INTRA" refs/heads/other)"
+assert_eq "E1 github got master" "$NEW_MASTER" "$(sha "$GH" refs/heads/master)"
+assert_eq "E1 github got awdi" "$NEW_AWDI" "$(sha "$GH" refs/heads/awdi)"
+assert_eq "E1 github got other" "$NEW_OTHER" "$(sha "$GH" refs/heads/other)"
+
+# E2: current -> Intra only the current branch
+make_policy_world e2
+GPUSH_ORIGIN_BRANCHES=current "$GPUSH" push "$WORK" >"$OUTFILE" 2>&1 </dev/null; RC=$?
+assert_eq "E2 current push rc" 0 "$RC"
+assert_eq "E2 intra got awdi (current)" "$NEW_AWDI" "$(sha "$INTRA" refs/heads/awdi)"
+assert_eq "E2 intra master unchanged" "$OLD_MASTER" "$(sha "$INTRA" refs/heads/master)"
+assert_eq "E2 intra no other" "" "$(sha "$INTRA" refs/heads/other)"
+assert_eq "E2 github got master" "$NEW_MASTER" "$(sha "$GH" refs/heads/master)"
+assert_eq "E2 github got other" "$NEW_OTHER" "$(sha "$GH" refs/heads/other)"
+
+# E3: default -> Intra only master (default branch)
+make_policy_world e3
+GPUSH_ORIGIN_BRANCHES=default "$GPUSH" push "$WORK" >"$OUTFILE" 2>&1 </dev/null; RC=$?
+assert_eq "E3 default-only push rc" 0 "$RC"
+assert_eq "E3 intra got master" "$NEW_MASTER" "$(sha "$INTRA" refs/heads/master)"
+assert_eq "E3 intra awdi unchanged" "$OLD_AWDI" "$(sha "$INTRA" refs/heads/awdi)"
+assert_eq "E3 intra no other" "" "$(sha "$INTRA" refs/heads/other)"
+assert_eq "E3 github got awdi" "$NEW_AWDI" "$(sha "$GH" refs/heads/awdi)"
+
+# E4: all -> old behavior, Intra gets everything
+make_policy_world e4
+GPUSH_ORIGIN_BRANCHES=all "$GPUSH" push "$WORK" >"$OUTFILE" 2>&1 </dev/null; RC=$?
+assert_eq "E4 all push rc" 0 "$RC"
+assert_eq "E4 intra got other" "$NEW_OTHER" "$(sha "$INTRA" refs/heads/other)"
+
+# E5: auto mode skips repos whose only difference is a branch held back
+# from Intra (no useless push attempts) but still pushes allowed branches
+make_policy_world e5
+GPUSH_ORIGIN_BRANCHES=current "$GPUSH" push "$WORK" >/dev/null 2>&1 </dev/null
+# now only master differs locally from Intra, and policy=current -> no work
+printf '%s\n' "$WORK" > "$W/repos"
+OUT=$(GPUSH_REPOS_FILE="$W/repos" GPUSH_ORIGIN_BRANCHES=current "$GPUSH" auto --silent 2>&1 </dev/null)
+assert_eq "E5 auto silent: no work left" "" "$OUT"
+
+echo "== notifications"
+FAKEBIN="$TMP/fakebin"; mkdir -p "$FAKEBIN"
+cat > "$FAKEBIN/curl" <<'FAKE'
+#!/usr/bin/env bash
+printf 'curl %s\n' "$*" >> "$FAKE_LOG"
+exit 0
+FAKE
+cat > "$FAKEBIN/notify-send" <<'FAKE'
+#!/usr/bin/env bash
+printf 'notify-send %s\n' "$*" >> "$FAKE_LOG"
+exit 0
+FAKE
+chmod +x "$FAKEBIN/curl" "$FAKEBIN/notify-send"
+
+FCASE="$TMP/fcases"; mkdir -p "$FCASE"
+git init -q -b master "$FCASE/repo"
+commit_file "$FCASE/repo" base.txt base "base"
+git -C "$FCASE/repo" remote add origin "$FCASE/does-not-exist.git"
+printf 'dirty\n' > "$FCASE/repo/dirty.txt"
+printf '%s\n' "$FCASE/repo" > "$FCASE/repos"
+FLOG="$TMP/fake.log"
+
+# F1: failed auto-push -> Telegram + desktop popup + marker
+env PATH="$FAKEBIN:$PATH" DISPLAY=:0 FAKE_LOG="$FLOG" \
+    GPUSH_TELEGRAM_TOKEN=faketok GPUSH_TELEGRAM_CHAT=999 \
+    GPUSH_REPOS_FILE="$FCASE/repos" \
+    "$GPUSH" auto --silent </dev/null >"$OUTFILE" 2>&1; RC=$?
+assert_ne "F1 failed auto rc nonzero" "0" "$RC"
+if [ -f "$HOME/.gpush_failed" ]; then ok "F1 failure marker written"; else bad "F1 failure marker written"; fi
+L=$(cat "$FLOG" 2>/dev/null)
+assert_contains "F1 telegram endpoint+token" "$L" "api.telegram.org/botfaketok/sendMessage"
+assert_contains "F1 telegram chat id" "$L" "chat_id=999"
+assert_contains "F1 telegram message text" "$L" "Auto-push failed for: repo"
+assert_contains "F1 desktop popup" "$L" "notify-send -u critical gpush: auto-push failed"
+
+# F2: next interactive command shows the warning from the marker
+OUT=$("$GPUSH" status "$FCASE/repo" 2>&1)
+assert_contains "F2 warning is shown" "$OUT" "last automatic push FAILED"
+assert_contains "F2 warning names failed repo" "$OUT" "Auto-push failed for: repo"
+
+# F3: a successful push clears the marker
+git init -q --bare -b master "$FCASE/good.git"
+git -C "$FCASE/repo" remote set-url origin "$FCASE/good.git"
+GPUSH_REPOS_FILE="$FCASE/repos" "$GPUSH" auto --silent </dev/null >"$OUTFILE" 2>&1; RC=$?
+assert_eq "F3 fixed auto rc" 0 "$RC"
+if [ ! -e "$HOME/.gpush_failed" ]; then ok "F3 marker cleared after success"; else bad "F3 marker cleared after success"; fi
+
+# F4: Telegram credentials from config file when env vars are not set
+git -C "$FCASE/repo" remote set-url origin "$FCASE/does-not-exist.git"
+mkdir -p "$HOME/.config/gpush"
+printf 'token=filetok\nchat=filechat\n' > "$HOME/.config/gpush/telegram.conf"
+chmod 600 "$HOME/.config/gpush/telegram.conf"
+: > "$FLOG"
+printf 'dirty2\n' > "$FCASE/repo/dirty.txt"
+env -u GPUSH_TELEGRAM_TOKEN -u GPUSH_TELEGRAM_CHAT PATH="$FAKEBIN:$PATH" DISPLAY=:0 FAKE_LOG="$FLOG" \
+    GPUSH_REPOS_FILE="$FCASE/repos" \
+    "$GPUSH" auto --silent </dev/null >"$OUTFILE" 2>&1; RC=$?
+assert_ne "F4 failed auto rc nonzero" "0" "$RC"
+L=$(cat "$FLOG" 2>/dev/null)
+assert_contains "F4 config token used" "$L" "api.telegram.org/botfiletok/sendMessage"
+assert_contains "F4 config chat used" "$L" "chat_id=filechat"
+rm -f "$HOME/.config/gpush/telegram.conf"
+
+# F5: no display and no telegram -> no popup/API call, marker still written
+: > "$FLOG"
+printf 'dirty3\n' > "$FCASE/repo/dirty.txt"
+env -u DISPLAY -u WAYLAND_DISPLAY -u GPUSH_TELEGRAM_TOKEN -u GPUSH_TELEGRAM_CHAT \
+    PATH="$FAKEBIN:$PATH" FAKE_LOG="$FLOG" GPUSH_REPOS_FILE="$FCASE/repos" \
+    "$GPUSH" auto --silent </dev/null >"$OUTFILE" 2>&1; RC=$?
+assert_ne "F5 failed auto rc nonzero" "0" "$RC"
+assert_eq "F5 no popup/API without display+config" "" "$(cat "$FLOG" 2>/dev/null)"
+if [ -f "$HOME/.gpush_failed" ]; then ok "F5 marker written (offline fallback)"; else bad "F5 marker written (offline fallback)"; fi
+
+# F6: successful silent auto-push (the logout case) notifies Telegram
+git init -q --bare -b master "$FCASE/good2.git"
+git -C "$FCASE/repo" remote set-url origin "$FCASE/good2.git"
+printf 'dirty4\n' > "$FCASE/repo/dirty.txt"
+: > "$FLOG"
+env -u DISPLAY -u WAYLAND_DISPLAY PATH="$FAKEBIN:$PATH" FAKE_LOG="$FLOG" \
+    GPUSH_TELEGRAM_TOKEN=faketok GPUSH_TELEGRAM_CHAT=999 \
+    GPUSH_REPOS_FILE="$FCASE/repos" \
+    "$GPUSH" auto --silent </dev/null >"$OUTFILE" 2>&1; RC=$?
+assert_eq "F6 successful auto rc" 0 "$RC"
+L=$(cat "$FLOG" 2>/dev/null)
+assert_contains "F6 success telegram sent" "$L" "api.telegram.org/botfaketok/sendMessage"
+assert_contains "F6 success message" "$L" "auto-push OK"
+assert_contains "F6 success names repo" "$L" "Pushed: repo"
+if [ ! -e "$HOME/.gpush_failed" ]; then ok "F6 marker cleared after success"; else bad "F6 marker cleared after success"; fi
+
+# F7: GPUSH_NOTIFY_SUCCESS=0 disables the success message
+printf 'dirty5\n' > "$FCASE/repo/dirty.txt"
+: > "$FLOG"
+env -u DISPLAY -u WAYLAND_DISPLAY PATH="$FAKEBIN:$PATH" FAKE_LOG="$FLOG" \
+    GPUSH_TELEGRAM_TOKEN=faketok GPUSH_TELEGRAM_CHAT=999 GPUSH_NOTIFY_SUCCESS=0 \
+    GPUSH_REPOS_FILE="$FCASE/repos" \
+    "$GPUSH" auto --silent </dev/null >"$OUTFILE" 2>&1; RC=$?
+assert_eq "F7 disabled-notify auto rc" 0 "$RC"
+assert_eq "F7 no telegram when disabled" "" "$(cat "$FLOG" 2>/dev/null)"
 
 echo "----"
 echo "PASS=$PASS FAIL=$FAILS"
