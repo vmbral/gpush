@@ -18,11 +18,32 @@ for arg in "$@"; do
     --autostart) AUTOSTART=1 ;;
     --uninstall) UNINSTALL=1 ;;
     --prefix) echo "error: --prefix needs a value, use --prefix=DIR" >&2; exit 2 ;;
-    --prefix=*) PREFIX="${arg#--prefix=}" ;;
+    --prefix=*)
+      PREFIX="${arg#--prefix=}"
+      if [ -z "$PREFIX" ]; then
+        echo "error: --prefix needs a non-empty directory" >&2
+        exit 2
+      fi
+      ;;
     -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
+
+# Resolve ~ and relative prefixes to an absolute path (the autostart Exec
+# needs one and must keep working regardless of the login cwd).
+case "$PREFIX" in
+  /*) ;;
+  *)
+    if [ "$PREFIX" = '~' ]; then
+      PREFIX="$HOME"
+    elif [ "${PREFIX:0:1}" = '~' ] && [ "${PREFIX:1:1}" = "/" ]; then
+      PREFIX="$HOME/${PREFIX:2}"
+    else
+      PREFIX="$(pwd)/$PREFIX"
+    fi
+    ;;
+esac
 
 FILES=(gpush gpush-auto.sh gpush-watcher.sh)
 DESKTOP="$HOME/.config/autostart/gpush-watcher.desktop"
@@ -44,13 +65,22 @@ install_one() {
   echo "  installed $PREFIX/$f"
 }
 
+# Escape a path for a quoted Exec argument in a .desktop file.
+desktop_exec_path() {
+  local p="$1"
+  p=$(printf '%s' "$p" | sed 's/[\\"`$]/\\&/g; s/%/%%/g')
+  printf '"%s"' "$p"
+}
+
 install_desktop() {
+  local exec_path
+  exec_path=$(desktop_exec_path "$PREFIX/gpush-watcher.sh")
   mkdir -p "$(dirname "$DESKTOP")"
   cat > "$DESKTOP" <<EOF
 [Desktop Entry]
 Type=Application
 Name=GPush Auto Watcher
-Exec=/bin/bash -c "$PREFIX/gpush-watcher.sh"
+Exec=$exec_path
 Hidden=false
 NoDisplay=true
 X-GNOME-Autostart-enabled=true
@@ -107,7 +137,7 @@ fi
 
 case ":$PATH:" in
   *":$PREFIX:"*) ;;
-  *) echo "warning: $PREFIX is not in your PATH. Add it, e.g.: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+  *) printf "warning: %s is not in your PATH. Add it, e.g.: export PATH=\"%s:\$PATH\"\n" "$PREFIX" "$PREFIX" ;;
 esac
 
 echo

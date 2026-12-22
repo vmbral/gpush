@@ -4,6 +4,12 @@
 # config (HOME and global git config are redirected), no real remotes touched.
 # Usage: bash tests/run-tests.sh
 set -u
+# Isolate from the caller's settings: GPUSH_* exported in the environment
+# could change policy or even send real notifications on success paths.
+while IFS= read -r v; do
+  case "$v" in GPUSH_*) unset "$v" ;; esac
+done < <(compgen -e)
+unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 GPUSH="$ROOT/gpush"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/gpush-tests.XXXXXX")"
@@ -291,15 +297,121 @@ OUT=$(GPUSH_REPOS_FILE="$TMP/does-not-exist" "$GPUSH" list 2>&1); RC=$?
 assert_eq "C12 list with no file rc" 0 "$RC"
 assert_eq "C12 list with no file prints nothing" "" "$OUT"
 
+echo "== repo file robustness"
+# R1: missing repos file fails loudly on every action command and does NOT
+# clear the previous failure marker.
+MISSING_REPOS="$TMP/definitely-missing-repos"
+BROKEN_MARKER="$HOME/.gpush_failed"
+check_missing_repos() { # label args...
+  local label="$1"; shift
+  local out rc
+  printf 'previous failure\n' > "$BROKEN_MARKER"
+  out=$(cd "$TMP/neutral" && GPUSH_REPOS_FILE="$MISSING_REPOS" "$GPUSH" "$@" </dev/null 2>&1); rc=$?
+  assert_ne "$label rc nonzero" "0" "$rc"
+  assert_contains "$label says no repos file" "$out" "no repos file"
+  assert_eq "$label marker preserved" "previous failure" "$(cat "$BROKEN_MARKER" 2>/dev/null)"
+}
+check_missing_repos "R1 plain gpush missing repos file"
+check_missing_repos "R1 push missing repos file" push
+check_missing_repos "R1 pull missing repos file" pull
+check_missing_repos "R1 status missing repos file" status
+check_missing_repos "R1 auto missing repos file" auto --silent
+
+# R2: repos file exists but all tracked dirs are gone -> nonzero, marker kept
+GONE="$TMP/gone-repo"
+mkdir -p "$GONE"; git init -q -b master "$GONE"; rm -rf "$GONE"
+printf '%s\n' "$GONE" > "$TMP/gone-repos"
+printf 'previous failure\n' > "$BROKEN_MARKER"
+OUT=$(cd "$TMP/neutral" && GPUSH_REPOS_FILE="$TMP/gone-repos" "$GPUSH" push </dev/null 2>&1); RC=$?
+assert_ne "R2 vanished tracked repo rc nonzero" "0" "$RC"
+assert_contains "R2 vanished tracked repo reported" "$OUT" "no tracked repositories"
+assert_eq "R2 vanished tracked repo marker preserved" "previous failure" "$(cat "$BROKEN_MARKER" 2>/dev/null)"
+rm -f "$BROKEN_MARKER"
+
+# R3: relative entries in the repos file are rejected with a warning instead
+# of silently breaking after the first repo cd.
+printf 'repoA\n%s\n' "$A" > "$TMP/rel-repos"
+OUT=$(GPUSH_REPOS_FILE="$TMP/rel-repos" "$GPUSH" list 2>"$TMP/rel.err"); RC=$?
+assert_eq "R3 list with relative entry rc" 0 "$RC"
+assert_eq "R3 only absolute entry listed" "$A" "$OUT"
+assert_contains "R3 warns about relative entry" "$(cat "$TMP/rel.err")" "ignoring non-absolute path"
+
+# R4: track reports write failure instead of claiming success
+RO_REPOS="$TMP/ro-repos"
+printf '%s\n' "$A" > "$RO_REPOS"; chmod 444 "$RO_REPOS"
+OUT=$(GPUSH_REPOS_FILE="$RO_REPOS" "$GPUSH" track "$B" 2>&1); RC=$?
+assert_ne "R4 track unwritable file rc nonzero" "0" "$RC"
+assert_contains "R4 track reports write failure" "$OUT" "cannot write"
+assert_not_contains "R4 track does not claim success" "$OUT" "tracking:"
+assert_eq "R4 file unchanged" "$A" "$(cat "$RO_REPOS")"
+
+# R5: untrack preserves the repos file mode and missing file is an error
+MODE_REPOS="$TMP/mode-repos"
+printf '%s\n%s\n' "$A" "$B" > "$MODE_REPOS"; chmod 640 "$MODE_REPOS"
+OUT=$(GPUSH_REPOS_FILE="$MODE_REPOS" "$GPUSH" untrack "$A" 2>&1); RC=$?
+assert_eq "R5 untrack rc" 0 "$RC"
+assert_eq "R5 remaining entry kept" "$B" "$(cat "$MODE_REPOS")"
+assert_eq "R5 mode preserved" "640" "$(stat -c %a "$MODE_REPOS" 2>/dev/null)"
+OUT=$(GPUSH_REPOS_FILE="$TMP/no-such-untrack" "$GPUSH" untrack "$A" 2>&1); RC=$?
+assert_ne "R5 untrack missing repos file rc nonzero" "0" "$RC"
+assert_contains "R5 untrack missing file message" "$OUT" "no repos file"
+
 echo "== install"
 PFX="$TMP/prefixed"
 "$ROOT/install.sh" --prefix="$PFX" --autostart </dev/null >"$OUTFILE" 2>&1; RC=$?
 assert_eq "D1 install --prefix --autostart rc" 0 "$RC"
 if [ -x "$PFX/gpush" ] && cmp -s "$ROOT/gpush" "$PFX/gpush"; then ok "D1 gpush installed to prefix"; else bad "D1 gpush installed to prefix"; fi
 DESK="$HOME/.config/autostart/gpush-watcher.desktop"
-assert_contains "D1 desktop entry uses custom prefix" "$(cat "$DESK" 2>/dev/null)" "Exec=/bin/bash -c \"$PFX/gpush-watcher.sh\""
+assert_contains "D1 desktop entry uses custom prefix" "$(cat "$DESK" 2>/dev/null)" "Exec=\"$PFX/gpush-watcher.sh\""
+assert_not_contains "D1 desktop entry has no hardcoded bash path" "$(cat "$DESK" 2>/dev/null)" "/bin/bash"
+assert_contains "D1 PATH warning names custom prefix" "$(cat "$OUTFILE")" "$PFX is not in your PATH"
+assert_not_contains "D1 PATH warning not default prefix" "$(cat "$OUTFILE")" "$HOME/.local/bin is not in your PATH"
 "$PFX/gpush-auto.sh" --silent >"$OUTFILE" 2>&1 </dev/null; RC=$?
 assert_eq "D1 gpush-auto resolves gpush next to itself" 0 "$RC"
+
+# D2: empty --prefix is rejected before creating anything
+"$ROOT/install.sh" --prefix= </dev/null >"$OUTFILE" 2>&1; RC=$?
+assert_eq "D2 empty --prefix rejected rc" 2 "$RC"
+assert_contains "D2 empty --prefix explained" "$(cat "$OUTFILE")" "non-empty directory"
+
+# D3: relative prefix is normalized to an absolute path in the desktop entry
+RELDIR="$TMP/relprefix"
+mkdir -p "$RELDIR"
+(cd "$RELDIR" && "$ROOT/install.sh" --prefix=bin --autostart </dev/null >"$OUTFILE" 2>&1); RC=$?
+assert_eq "D3 relative prefix install rc" 0 "$RC"
+assert_contains "D3 desktop entry absolute" "$(cat "$DESK" 2>/dev/null)" "Exec=\"$RELDIR/bin/gpush-watcher.sh\""
+
+# D4: a prefix with spaces is quoted correctly in the desktop entry
+SPACEPFX="$TMP/prefix with space"
+"$ROOT/install.sh" --prefix="$SPACEPFX" --autostart </dev/null >"$OUTFILE" 2>&1; RC=$?
+assert_eq "D4 space prefix install rc" 0 "$RC"
+assert_contains "D4 desktop entry quotes spaced path" "$(cat "$DESK" 2>/dev/null)" "Exec=\"$SPACEPFX/gpush-watcher.sh\""
+
+# D5: get-gpush download mode cleans its temp dir (no exec skipping EXIT trap)
+DL="$TMP/dl"; mkdir -p "$DL" "$TMP/leakdir"
+cp "$ROOT/get-gpush.sh" "$DL/get-gpush.sh"; chmod +x "$DL/get-gpush.sh"
+DLBIN="$TMP/dlbin"; mkdir -p "$DLBIN"
+cat > "$DLBIN/curl" <<'FAKE'
+#!/usr/bin/env bash
+out=""; url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+f="${url##*/}"
+[ -n "$out" ] && cp "$FAKE_SRC/$f" "$out"
+FAKE
+chmod +x "$DLBIN/curl"
+DLHOME="$TMP/dlhome"; mkdir -p "$DLHOME"
+TMPDIR="$TMP/leakdir" PATH="$DLBIN:$PATH" FAKE_SRC="$ROOT" HOME="$DLHOME" \
+  GPUSH_REPOS_FILE="$TMP/dlrepos" bash "$DL/get-gpush.sh" --prefix="$TMP/dlprefix" \
+  >"$OUTFILE" 2>&1; RC=$?
+assert_eq "D5 get-gpush download install rc" 0 "$RC"
+if [ -x "$TMP/dlprefix/gpush" ]; then ok "D5 get-gpush installed gpush"; else bad "D5 get-gpush installed gpush"; fi
+assert_eq "D5 get-gpush removed temp dir" "" "$(ls -A "$TMP/leakdir" 2>/dev/null)"
 
 echo "== push policy (school/Intra vs GitHub)"
 # Local commits on master, dev (current) and other (new branch, not on any remote).
@@ -379,6 +491,8 @@ case "$all" in
     fi ;;
   *getMe*)
     printf '%s\n' '{"ok":true,"result":{"username":"gpush_test_bot"}}' ;;
+  *sendMessage*)
+    [ "${FAKE_SEND_FAIL:-}" = 1 ] && exit 22 ;;
 esac
 exit 0
 FAKE
@@ -387,7 +501,12 @@ cat > "$FAKEBIN/notify-send" <<'FAKE'
 printf 'notify-send %s\n' "$*" >> "$FAKE_LOG"
 exit 0
 FAKE
-chmod +x "$FAKEBIN/curl" "$FAKEBIN/notify-send"
+cat > "$FAKEBIN/zenity" <<'FAKE'
+#!/usr/bin/env bash
+printf 'zenity %s\n' "$*" >> "$FAKE_LOG"
+exit 1
+FAKE
+chmod +x "$FAKEBIN/curl" "$FAKEBIN/notify-send" "$FAKEBIN/zenity"
 
 FCASE="$TMP/fcases"; mkdir -p "$FCASE"
 git init -q -b master "$FCASE/repo"
@@ -508,6 +627,24 @@ L=$(cat "$FLOG" 2>/dev/null)
 assert_not_contains "F10 no failure popup when disabled" "$L" "notify-send"
 assert_contains "F10 telegram still sent" "$L" "auto-push FAILED"
 
+# F11: ask dialog title follows GPUSH_ASK_TIME (custom, then invalid -> 21:00)
+printf 'dirty9\n' > "$FCASE/repo/dirty9.txt"
+: > "$FLOG"
+env DISPLAY=:0 PATH="$FAKEBIN:$PATH" FAKE_LOG="$FLOG" GPUSH_ASK_TIME=07:05 \
+    GPUSH_REPOS_FILE="$FCASE/repos" \
+    "$GPUSH" auto --ask </dev/null >"$OUTFILE" 2>&1; RC=$?
+assert_eq "F11 auto ask decline rc" 0 "$RC"
+L=$(cat "$FLOG" 2>/dev/null)
+assert_contains "F11 custom ask time title" "$L" "--title=7:05 AM Git Push"
+assert_contains "F11 dialog lists repo" "$L" "repo"
+: > "$FLOG"
+env DISPLAY=:0 PATH="$FAKEBIN:$PATH" FAKE_LOG="$FLOG" GPUSH_ASK_TIME=not-a-time \
+    GPUSH_REPOS_FILE="$FCASE/repos" \
+    "$GPUSH" auto --ask </dev/null >"$OUTFILE" 2>&1; RC=$?
+assert_eq "F12 auto ask invalid time rc" 0 "$RC"
+L=$(cat "$FLOG" 2>/dev/null)
+assert_contains "F12 invalid ask time falls back" "$L" "--title=9:00 PM Git Push"
+
 echo "== telegram setup"
 TCFG="$TMP/telegram.conf"
 # G1: flags save the config (mode 600), verify the token and send a test
@@ -588,6 +725,76 @@ printf 'token=modetok\nchat=1\n' > "$TMP/telegram8.conf"; chmod 644 "$TMP/telegr
 OUT=$(GPUSH_TELEGRAM_CONFIG="$TMP/telegram8.conf" "$GPUSH" telegram --show 2>&1)
 assert_contains "H4 warns about permissions" "$OUT" "chmod 600"
 assert_contains "H4 still shows chat" "$OUT" "chat:        1"
+
+# G7: missing option values fail fast (previously looped forever)
+run_timeout() { # secs command...
+  local secs="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"; else "$@"; fi
+}
+OUT=$(run_timeout 3 "$GPUSH" telegram --token </dev/null 2>&1); RC=$?
+assert_eq "G7 --token without value rc" 2 "$RC"
+assert_contains "G7 --token without value message" "$OUT" "--token needs a value"
+OUT=$(run_timeout 3 "$GPUSH" telegram --chat </dev/null 2>&1); RC=$?
+assert_eq "G7 --chat without value rc" 2 "$RC"
+assert_contains "G7 --chat without value message" "$OUT" "--chat needs a value"
+OUT=$(run_timeout 3 "$GPUSH" telegram --token= </dev/null 2>&1); RC=$?
+assert_eq "G7 --token= empty rc" 2 "$RC"
+assert_contains "G7 --token= empty message" "$OUT" "--token needs a value"
+
+# G8: custom config parent directory is NOT chmodded to 700
+CUSTOM_PARENT="$TMP/customcfg"; mkdir -p "$CUSTOM_PARENT"; chmod 755 "$CUSTOM_PARENT"
+GPUSH_TELEGRAM_CONFIG="$CUSTOM_PARENT/telegram.conf" PATH="$FAKEBIN:$PATH" FAKE_LOG="$FLOG" \
+  "$GPUSH" telegram --token customtok --chat 5 --no-test >"$OUTFILE" 2>&1; RC=$?
+assert_eq "G8 custom config parent install rc" 0 "$RC"
+assert_eq "G8 custom config file mode 600" "600" "$(stat -c %a "$CUSTOM_PARENT/telegram.conf" 2>/dev/null)"
+assert_eq "G8 custom parent mode preserved" "755" "$(stat -c %a "$CUSTOM_PARENT" 2>/dev/null)"
+
+# G9: if the test message fails, the saved config is mentioned and kept
+: > "$FLOG"
+OUT=$(GPUSH_TELEGRAM_CONFIG="$TMP/telegram-fail.conf" PATH="$FAKEBIN:$PATH" \
+  FAKE_LOG="$FLOG" FAKE_SEND_FAIL=1 \
+  "$GPUSH" telegram --token failtok --chat 6 2>&1); RC=$?
+assert_ne "G9 failed test message rc nonzero" "0" "$RC"
+assert_contains "G9 notes config was saved" "$OUT" "config was saved"
+if [ -f "$TMP/telegram-fail.conf" ]; then ok "G9 config kept after failed test"; else bad "G9 config kept after failed test"; fi
+
+# H5: chat ids must be optional '-' + digits only
+OUT=$(printf '\n' | GPUSH_TELEGRAM_CONFIG="$TMP/telegram-badchat.conf" \
+  PATH="$FAKEBIN:$PATH" FAKE_LOG="$FLOG" \
+  "$GPUSH" telegram --token tok --chat 1-2 --no-test 2>&1); RC=$?
+assert_ne "H5 hyphenated chat id rejected" "0" "$RC"
+assert_contains "H5 invalid chat error" "$OUT" "no valid chat id"
+OUT=$(printf '\n' | GPUSH_TELEGRAM_CONFIG="$TMP/telegram-badchat2.conf" \
+  PATH="$FAKEBIN:$PATH" FAKE_LOG="$FLOG" \
+  "$GPUSH" telegram --token tok --chat -- --no-test 2>&1); RC=$?
+assert_ne "H5 double-dash chat id rejected" "0" "$RC"
+if [ ! -e "$TMP/telegram-badchat.conf" ] && [ ! -e "$TMP/telegram-badchat2.conf" ]; then
+  ok "H5 invalid chat ids not saved"
+else
+  bad "H5 invalid chat ids not saved"
+fi
+
+echo "== watcher"
+# W1: invalid GPUSH_ASK_TIME warns and falls back instead of killing watcher
+RUN_DIR="$TMP/xdg-runtime"; mkdir -p "$RUN_DIR"; chmod 700 "$RUN_DIR"
+: > "$HOME/.gpush.log"
+env HOME="$HOME" XDG_RUNTIME_DIR="$RUN_DIR" GPUSH_REPOS_FILE="$TMP/no-repos-at-all" \
+    GPUSH_ASK_TIME="not-a-time" PATH="$FAKEBIN:$PATH" FAKE_LOG="$FLOG" \
+    "$ROOT/gpush-watcher.sh" >/dev/null 2>&1 &
+WPID=$!
+sleep 0.5
+WALIVE=0
+if kill -0 "$WPID" 2>/dev/null; then WALIVE=1; fi
+kill -TERM "$WPID" 2>/dev/null || true
+wait "$WPID" 2>/dev/null || true
+assert_eq "W1 watcher stayed alive on invalid time" 1 "$WALIVE"
+assert_contains "W1 warns about invalid GPUSH_ASK_TIME" "$(cat "$HOME/.gpush.log" 2>/dev/null)" "invalid GPUSH_ASK_TIME"
+assert_contains "W1 fallback time logged" "$(cat "$HOME/.gpush.log" 2>/dev/null)" "using 21:00"
+if [ -f "$RUN_DIR/gpush-watcher-$(id -u).lock" ]; then
+  ok "W1 lock file lives in XDG_RUNTIME_DIR"
+else
+  bad "W1 lock file lives in XDG_RUNTIME_DIR"
+fi
 
 echo "----"
 echo "PASS=$PASS FAIL=$FAILS"

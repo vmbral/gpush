@@ -51,7 +51,7 @@ run_installer() {
   local dir="$1"; shift
   local args=()
   while IFS= read -r a; do [ -n "$a" ] && args+=("$a"); done < <(maybe_add_termux_prefix "$@")
-  exec bash "$dir/install.sh" "${args[@]}"
+  bash "$dir/install.sh" "${args[@]}"
 }
 
 # Local mode: running inside a clone that has the files.
@@ -62,10 +62,13 @@ else
   SCRIPT_DIR=""
 fi
 if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/install.sh" ] && [ -f "$SCRIPT_DIR/gpush" ]; then
-  run_installer "$SCRIPT_DIR" "$@"
+  run_installer "$SCRIPT_DIR" "$@" || exit $?
+  exit 0
 fi
 
 # Download mode: fetch the scripts, sanity-check them, then install.
+# EXIT trap cleans TMP_DIR when run_installer returns (no exec, which would
+# replace the shell and skip the trap).
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 for f in gpush gpush-auto.sh gpush-watcher.sh install.sh; do

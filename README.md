@@ -389,9 +389,10 @@ bash tests/run-tests.sh
 
 The suite runs against local temporary bare repos: **no network, no global
 git config, and nothing in your real repos is touched**. It currently covers
-167 checks: targeting, multi-remote sync/merge/convergence, pull sources,
+234 checks: targeting, multi-remote sync/merge/convergence, pull sources,
 conflict cleanup, push-policy matrix, Telegram/desktop notifications,
-Telegram setup and token handling, and installs with a custom prefix.
+Telegram setup and token handling, repos-file failure handling, installs
+with custom prefixes, and watcher validation.
 
 CI (`.github/workflows/ci.yml`) runs `bash -n`, `shellcheck` and the full
 suite on every push and pull request.
@@ -419,7 +420,7 @@ gpush-auto.sh            # watcher helper: exec gpush auto --silent|--ask
 gpush-watcher.sh         # autostart watcher: daily ask + logout push
 install.sh               # local installer / uninstaller (--prefix, --autostart)
 get-gpush.sh             # curl | bash bootstrap
-tests/run-tests.sh       # 167-check regression suite (local bare repos)
+tests/run-tests.sh       # 234-check regression suite (local bare repos)
 .github/workflows/ci.yml # bash -n + shellcheck + tests
 docs/demo.svg            # the terminal demo at the top
 ```

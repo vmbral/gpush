@@ -3,6 +3,54 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.6.1] - 2026-12-22
+
+### Fixed
+
+- **`gpush telegram` no longer hangs on a missing option value.** `--token`
+  or `--chat` with no value (or an empty `--token=`/`--chat=`) now exits 2
+  with a clear error instead of spinning forever.
+- **Missing or unusable repos files fail loudly and preserve the failure
+  marker.** Plain `gpush`, `push`, `pull`, `status` and `auto` now exit
+  nonzero when `~/.gpush_repos` is missing or every tracked repo directory
+  is gone, instead of silently exiting 0 and clearing `~/.gpush_failed`.
+  Relative entries in the repos file are rejected with a warning so they
+  cannot break after the first repo `cd`.
+- **`track` / `untrack` handle write failures properly.** `track` reports an
+  unwritable repos file instead of claiming success; `untrack` preserves the
+  file's permissions, reports failed updates, and treats a missing repos
+  file as an error (exit 1) like "not tracked".
+- **Watcher survives a bad `GPUSH_ASK_TIME`.** Invalid values now log a
+  warning and fall back to `21:00` instead of aborting the watcher; the ask
+  dialog title uses the configured time (`7:05 AM Git Push`). Its lock file
+  moves to `${XDG_RUNTIME_DIR:-/tmp}` with `umask 077`, and the
+  `dbus-monitor` grandchild is cleaned up on logout/TERM.
+- **`get-gpush.sh` cleans its download temp dir.** `install.sh` is no longer
+  `exec`'d, so the `EXIT` trap removes the temp directory after install.
+- **`install.sh` prefix handling hardened.** Empty `--prefix=` is rejected,
+  relative and `~/` prefixes are normalized to absolute paths, `--prefix`
+  PATH warnings name the actual prefix, and the autostart entry invokes
+  `gpush-watcher.sh` directly (properly escaped for spaces) instead of a
+  hardcoded `/bin/bash -c` wrapper.
+- **Telegram config setup no longer chmods an existing parent directory**
+  (such as `$HOME`) to 700; only a newly created or the default
+  `~/.config/gpush` dir is tightened. Chat ids must be an optional `-`
+  followed by digits, `getUpdates` chat detection is stricter, and a
+  failed test message now notes that the config was saved.
+- Piped yes/no answers without a trailing newline are accepted.
+
+### Tests
+
+- Test suite now at 234 checks. New coverage: missing option values,
+  missing/vanished repos files and failure-marker preservation, relative
+  entries, `track`/`untrack` failure modes and mode preservation, install
+  prefix edge cases (empty, relative, spaces), `get-gpush.sh` temp-dir
+  cleanup, invalid `GPUSH_ASK_TIME`, watcher lock placement, ask dialog
+  titles, custom config parent permissions, invalid chat ids, and test-send
+  failure messaging. The suite also scrubs inherited `GPUSH_*` variables
+  and display/session env so a user's real notification config can never be
+  used by tests.
+
 ## [1.6.0] - 2026-12-21
 
 ### Added

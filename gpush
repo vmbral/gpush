@@ -5,11 +5,13 @@
 # remote (origin): current + default branch by default (GPUSH_ORIGIN_BRANCHES).
 # If a push is rejected because a remote moved, it asks before syncing.
 
-VERSION="1.6.0"
+VERSION="1.6.1"
 REPOS_FILE="${GPUSH_REPOS_FILE:-$HOME/.gpush_repos}"
 MODE="interactive"   # interactive | silent | ask
 EXPLICIT_MSG=""
 PULL_SPEC=""         # pull source: both (default) | origin | github | <remote>
+TARGET_REPO=""       # explicit/cwd repo; empty means all tracked
+TARGETS=()           # filled by load_targets
 
 usage() {
   cat <<'EOF'
@@ -64,14 +66,24 @@ EOF
 }
 
 die_repos() {
-  [ -f "$REPOS_FILE" ] || { echo "gpush: no repos file ($REPOS_FILE). Use: gpush track <path>" >&2; exit 1; }
+  if [ ! -f "$REPOS_FILE" ]; then
+    echo "gpush: no repos file ($REPOS_FILE). Use: gpush track <path>" >&2
+    return 1
+  fi
 }
 
 tracked_repos() {
-  die_repos
+  die_repos || return 1
+  local r
   while IFS= read -r r; do
-    [ -n "$r" ] && [ -d "$r" ] && [ -e "$r/.git" ] && printf '%s\n' "$r"
+    [ -n "$r" ] || continue
+    case "$r" in
+      /*) ;;
+      *) echo "gpush: ignoring non-absolute path in $REPOS_FILE: $r" >&2; continue ;;
+    esac
+    [ -d "$r" ] && [ -e "$r/.git" ] && printf '%s\n' "$r"
   done < "$REPOS_FILE"
+  return 0
 }
 
 is_repo_path() { [ -n "$1" ] && { [ -d "$1/.git" ] || [ -f "$1/.git" ]; }; }
@@ -83,13 +95,13 @@ ask_yes_no() {
   local ans=""
   if [ -t 0 ]; then
     printf '%s [y/N] ' "$1" >&2
-    IFS= read -r ans || return 2
+    IFS= read -r ans || { [ -n "$ans" ] || return 2; }
   elif [ -p /dev/stdin ] || [ -f /dev/stdin ]; then
     printf '%s [y/N] ' "$1" >&2
-    IFS= read -r ans || return 2
+    IFS= read -r ans || { [ -n "$ans" ] || return 2; }
   elif (exec 3</dev/tty) 2>/dev/null; then
     printf '%s [y/N] ' "$1" >/dev/tty
-    IFS= read -r ans </dev/tty || return 2
+    IFS= read -r ans </dev/tty || { [ -n "$ans" ] || return 2; }
   else
     return 2
   fi
@@ -116,6 +128,8 @@ pull_decision() {
 
 # --- repo helpers --------------------------------------------------------------
 cur_branch() { git symbolic-ref --short HEAD 2>/dev/null; }
+# Includes untracked files on purpose: gpush's commit step adds them (-A),
+# and pull refuses to run while the working tree is dirty.
 is_dirty()   { [ -n "$(git status --porcelain 2>/dev/null)" ]; }
 local_branches() { git for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null; }
 
@@ -466,28 +480,29 @@ ask_secret() { # <prompt>
   printf '%s' "$ans"
 }
 
-telegram_check_token() { # <token>
-  local json
-  json=$(telegram_curl "$1" getMe) || return 1
-  printf '%s' "$json" | grep -q '"ok"[[:space:]]*:[[:space:]]*true'
-}
-
 # Last chat id seen in getUpdates (the user must have messaged the bot).
 telegram_detect_chat() { # <token>
   local json
   json=$(telegram_curl "$1" getUpdates) || return 0
   printf '%s' "$json" | tr -d '\n' \
-    | grep -oE '"chat"[^}]*"id"[[:space:]]*:[[:space:]]*-?[0-9]+' \
+    | grep -oE '"chat"[[:space:]]*:[[:space:]]*\{[^{}]*"id"[[:space:]]*:[[:space:]]*-?[0-9]+' \
     | tail -n 1 | grep -oE -- '-?[0-9]+$'
 }
 
 # Save token/chat atomically with mode 600 (directory 700).
 telegram_save_config() { # <token> <chat>
-  local f dir tmp
+  local f dir tmp created=0
   f=$(telegram_config_path)
   dir=$(dirname "$f")
-  mkdir -p "$dir" || return 1
-  chmod 700 "$dir" 2>/dev/null || true
+  if [ ! -d "$dir" ]; then
+    mkdir -p "$dir" || return 1
+    created=1
+  fi
+  # Only tighten a directory we just created or the default gpush config
+  # dir -- never chmod an existing parent like $HOME.
+  if [ "$created" -eq 1 ] || [ "$dir" = "$HOME/.config/gpush" ]; then
+    chmod 700 "$dir" 2>/dev/null || true
+  fi
   tmp=$(mktemp "$dir/.telegram.XXXXXX") || return 1
   if ! printf 'token=%s\nchat=%s\n' "$1" "$2" > "$tmp"; then
     rm -f "$tmp"; return 1
@@ -530,10 +545,7 @@ telegram_username_from_json() {
 }
 
 valid_chat_id() {
-  case "$1" in
-    ''|-|*[!0-9-]*) return 1 ;;
-    *) return 0 ;;
-  esac
+  [[ "${1:-}" =~ ^-?[0-9]+$ ]]
 }
 
 # Guided setup: gpush telegram [--token T] [--chat ID] [--no-test] [--show]
@@ -542,10 +554,20 @@ cmd_telegram() {
   local me="" username="" tries
   while [ $# -gt 0 ]; do
     case "$1" in
-      --token)   token_flag="${2:-}"; shift 2 ;;
-      --token=*) token_flag="${1#*=}"; shift ;;
-      --chat)    chat_flag="${2:-}"; shift 2 ;;
-      --chat=*)  chat_flag="${1#*=}"; shift ;;
+      --token)
+        [ "$#" -ge 2 ] || { echo "gpush telegram: --token needs a value" >&2; return 2; }
+        token_flag="$2"; shift 2 ;;
+      --token=*)
+        token_flag="${1#*=}"
+        [ -n "$token_flag" ] || { echo "gpush telegram: --token needs a value" >&2; return 2; }
+        shift ;;
+      --chat)
+        [ "$#" -ge 2 ] || { echo "gpush telegram: --chat needs a value" >&2; return 2; }
+        chat_flag="$2"; shift 2 ;;
+      --chat=*)
+        chat_flag="${1#*=}"
+        [ -n "$chat_flag" ] || { echo "gpush telegram: --chat needs a value" >&2; return 2; }
+        shift ;;
       --no-test) do_test=0; shift ;;
       --test)    do_test=1; shift ;;
       --show)    show=1; shift ;;
@@ -639,6 +661,7 @@ MSG
       echo "Test message sent - check Telegram."
     else
       echo "Could not send the test message. Check the token, that you messaged the bot, and your internet." >&2
+      echo "The config was saved to $(telegram_config_path); retry later with: gpush telegram --test" >&2
       return 1
     fi
   fi
@@ -696,12 +719,30 @@ warn_previous_failure() {
   echo "  (details: ~/.gpush.log; cleared after the next successful push)" >&2
 }
 
+# "HH:MM" (24-hour) -> "9:00 PM"; invalid values fall back to 21:00.
+ask_time_label() {
+  local t="${1:-21:00}" h m suffix
+  case "$t" in
+    [0-1][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) ;;
+    *) t="21:00" ;;
+  esac
+  h="${t%%:*}"; m="${t##*:}"
+  h="${h#0}"
+  suffix="AM"
+  if [ "$h" -ge 12 ]; then suffix="PM"; fi
+  h=$((h % 12))
+  if [ "$h" -eq 0 ]; then h=12; fi
+  printf '%d:%s %s' "$h" "$m" "$suffix"
+}
+
 # --- commands ------------------------------------------------------------------
 cmd_auto() {
   MODE="${1:-silent}"
   MODE="${MODE#--}"; [ "$MODE" = "silent" ] || [ "$MODE" = "ask" ] || MODE="silent"
+  TARGET_REPO=""
   local repos=() targets=() r names=""
-  mapfile -t repos < <(tracked_repos)
+  load_targets || return 1
+  repos=("${TARGETS[@]}")
   for r in "${repos[@]}"; do
     ( cd "$r" 2>/dev/null && needs_work ) && targets+=("$r")
   done
@@ -719,7 +760,7 @@ cmd_auto() {
       bus="/run/user/$(id -u)/bus"
       [ -S "$bus" ] && export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"
     fi
-    zenity --question --title="9:00 PM Git Push" \
+    zenity --question --title="$(ask_time_label "${GPUSH_ASK_TIME:-21:00}") Git Push" \
       --text="Commit and push changes in:$names\nto school repo and all branches to GitHub?" \
       --width=360 >/dev/null 2>&1 || return 0
   fi
@@ -770,7 +811,25 @@ parse_target() {
 }
 
 target_or_all() {
-  if [ -n "$TARGET_REPO" ]; then printf '%s\n' "$TARGET_REPO"; else tracked_repos; fi
+  if [ -n "$TARGET_REPO" ]; then printf '%s\n' "$TARGET_REPO"; return 0; fi
+  die_repos || return 1
+  local out
+  out=$(tracked_repos) || return 1
+  if [ -z "$out" ]; then
+    echo "gpush: no tracked repositories in $REPOS_FILE (use: gpush track <path>)" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+
+# Fill global TARGETS; fails instead of silently doing nothing when the repos
+# file is missing or no tracked repo directory exists.
+load_targets() {
+  local out
+  TARGETS=()
+  out=$(target_or_all) || return 1
+  [ -n "$out" ] || return 1
+  mapfile -t TARGETS <<< "$out"
 }
 
 cmd_commit() {
@@ -778,10 +837,10 @@ cmd_commit() {
   warn_previous_failure
   parse_target "$@"
   EXPLICIT_MSG="$MSG_STRING"
-  local msg rc=0 r targets=()
+  local msg rc=0 r
   msg=$(resolve_msg)
-  mapfile -t targets < <(target_or_all)
-  for r in "${targets[@]}"; do process_repo "$r" "$msg" 1 || rc=1; done
+  load_targets || return 1
+  for r in "${TARGETS[@]}"; do process_repo "$r" "$msg" 1 || rc=1; done
   [ "$rc" -eq 0 ] && rm -f "$FAIL_MARKER"
   return "$rc"
 }
@@ -790,9 +849,9 @@ cmd_push() {
   MODE="interactive"
   warn_previous_failure
   parse_target "$@"
-  local rc=0 r targets=()
-  mapfile -t targets < <(target_or_all)
-  for r in "${targets[@]}"; do process_repo "$r" "" 0 || rc=1; done
+  local rc=0 r
+  load_targets || return 1
+  for r in "${TARGETS[@]}"; do process_repo "$r" "" 0 || rc=1; done
   [ "$rc" -eq 0 ] && rm -f "$FAIL_MARKER"
   return "$rc"
 }
@@ -813,13 +872,13 @@ ask_pull_source() {
   local prompt='Pull from: [b]oth origin(Intra)+GitHub (default), [o]rigin only, [g]itHub only? [b/o/g] '
   if [ -t 0 ]; then
     printf '%s' "$prompt" >&2
-    IFS= read -r ans || ans=""
+    IFS= read -r ans || true
   elif [ -p /dev/stdin ] || [ -f /dev/stdin ]; then
     printf '%s' "$prompt" >&2
-    IFS= read -r ans || ans=""
+    IFS= read -r ans || true
   elif (exec 3</dev/tty) 2>/dev/null; then
     printf '%s' "$prompt" >/dev/tty
-    IFS= read -r ans </dev/tty || ans=""
+    IFS= read -r ans </dev/tty || true
   fi
   ans="${ans//[[:space:]]/}"
   case "$ans" in
@@ -837,10 +896,10 @@ cmd_pull() {
   # First remaining word (if any) is the remote spec; rest is ignored.
   PULL_SPEC="${MSG_STRING%%[[:space:]]*}"
   PULL_SPEC="${PULL_SPEC//[[:space:]]/}"
-  local rc=0 r b remote targets=() remotes=()
-  mapfile -t targets < <(target_or_all)
-  ask_pull_source "${targets[@]}"
-  for r in "${targets[@]}"; do
+  local rc=0 r b remote remotes=()
+  load_targets || return 1
+  ask_pull_source "${TARGETS[@]}"
+  for r in "${TARGETS[@]}"; do
     cd "$r" || { rc=1; continue; }
     b=$(cur_branch)
     if [ -z "$b" ]; then echo "== $r: detached HEAD, skipped"; rc=1; continue; fi
@@ -864,9 +923,9 @@ cmd_status() {
   MODE="interactive"
   warn_previous_failure
   parse_target "$@"
-  local r b lb remote dirty_n targets=() remotes=()
-  mapfile -t targets < <(target_or_all)
-  for r in "${targets[@]}"; do
+  local r b lb remote dirty_n remotes=()
+  load_targets || return 1
+  for r in "${TARGETS[@]}"; do
     cd "$r" || continue
     mapfile -t remotes < <(all_remotes)
     # Refresh remote-tracking refs first, so ahead/behind is not stale
@@ -894,8 +953,8 @@ cmd_status() {
 
 ensure_repos_file() {
   [ -f "$REPOS_FILE" ] && return 0
-  mkdir -p "$(dirname "$REPOS_FILE")" 2>/dev/null || true
-  : > "$REPOS_FILE"
+  mkdir -p "$(dirname "$REPOS_FILE")" 2>/dev/null || return 1
+  : > "$REPOS_FILE" 2>/dev/null
 }
 
 cmd_track() {
@@ -907,8 +966,9 @@ cmd_track() {
       abs=$(cd "$p" && pwd)
       if grep -qxF "$abs" "$REPOS_FILE"; then
         echo "already tracked: $abs"
+      elif ! printf '%s\n' "$abs" >> "$REPOS_FILE" 2>/dev/null; then
+        echo "gpush: cannot write $REPOS_FILE" >&2; rc=1
       else
-        printf '%s\n' "$abs" >> "$REPOS_FILE"
         echo "tracking: $abs"
       fi
     else
@@ -919,19 +979,26 @@ cmd_track() {
 }
 
 cmd_untrack() {
-  local rc=0 p abs tmp
+  local rc=0 p abs tmp mode
   if [ "$#" -eq 0 ]; then echo "usage: gpush untrack <path>..." >&2; return 2; fi
   if [ ! -f "$REPOS_FILE" ]; then
-    echo "nothing tracked (no $REPOS_FILE)"; return 0
+    echo "gpush: no repos file ($REPOS_FILE)" >&2; return 1
   fi
+  mode=$(file_mode "$REPOS_FILE")
   for p in "$@"; do
     if is_repo_path "$p"; then abs=$(cd "$p" && pwd); else abs="$p"; fi
     if ! grep -qxF "$abs" "$REPOS_FILE"; then
       echo "not tracked: $abs"; rc=1; continue
     fi
-    tmp=$(mktemp) || return 1
+    if ! tmp=$(mktemp "$(dirname "$REPOS_FILE")/.gpush_repos.XXXXXX" 2>/dev/null); then
+      echo "gpush: cannot update $REPOS_FILE" >&2; rc=1; continue
+    fi
     grep -vxF "$abs" "$REPOS_FILE" > "$tmp" || true
-    mv "$tmp" "$REPOS_FILE"
+    if [ -n "$mode" ]; then chmod "$mode" "$tmp" 2>/dev/null || true; fi
+    if ! mv -f "$tmp" "$REPOS_FILE" 2>/dev/null; then
+      rm -f "$tmp"
+      echo "gpush: cannot update $REPOS_FILE" >&2; rc=1; continue
+    fi
     echo "untracked: $abs"
   done
   return "$rc"
